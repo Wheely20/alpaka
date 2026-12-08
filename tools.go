@@ -2,6 +2,9 @@ package main
 
 import (
 	"fmt"
+	"slices"
+	"sort"
+	"strings"
 
 	"alpaka/tools"
 
@@ -109,9 +112,151 @@ var toolEnableCmd = &cobra.Command{
 	},
 }
 
+// validateConfirmPattern validates a confirmation pattern (<server>__<tool> or <server>__*).
+func validateConfirmPattern(pattern string) (string, error) {
+	if strings.ContainsAny(pattern, " \t\n\r") {
+		return "", fmt.Errorf("invalid confirmation pattern '%s', expected <server>%s<tool> or <server>%s*", pattern, toolNameSeparator, toolNameSeparator)
+	}
+	parts := strings.SplitN(pattern, toolNameSeparator, 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", fmt.Errorf("invalid confirmation pattern '%s', expected <server>%s<tool> or <server>%s*", pattern, toolNameSeparator, toolNameSeparator)
+	}
+	return parts[0], nil
+}
+
+// addConfirmPattern adds pattern to cfg.ConfirmTools if not already present.
+func addConfirmPattern(cfg *Config, pattern string) bool {
+	if slices.Contains(cfg.ConfirmTools, pattern) {
+		return false
+	}
+	cfg.ConfirmTools = append(cfg.ConfirmTools, pattern)
+	return true
+}
+
+// removeConfirmPattern removes pattern from cfg.ConfirmTools if present.
+func removeConfirmPattern(cfg *Config, pattern string) bool {
+	var updated []string
+	removed := false
+	for _, entry := range cfg.ConfirmTools {
+		if entry == pattern {
+			removed = true
+			continue
+		}
+		updated = append(updated, entry)
+	}
+	if removed {
+		cfg.ConfirmTools = updated
+	}
+	return removed
+}
+
+var toolConfirmCmd = &cobra.Command{
+	Use:   "confirm",
+	Short: "Manages tool confirmation rules",
+}
+
+var toolConfirmListCmd = &cobra.Command{
+	Use:   "list",
+	Short: "Lists all tools and patterns requiring confirmation",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := loadConfig()
+		if err != nil {
+			return fmt.Errorf("Could not load configuration: %w", err)
+		}
+
+		var builtIn []string
+		for name, def := range tools.Registry {
+			if def.NeedsConfirmation {
+				builtIn = append(builtIn, internalServerName+toolNameSeparator+name)
+			}
+		}
+		sort.Strings(builtIn)
+
+		configured := slices.Clone(cfg.ConfirmTools)
+		sort.Strings(configured)
+
+		if len(builtIn) == 0 && len(configured) == 0 {
+			fmt.Println("No confirmation rules configured.")
+			return nil
+		}
+
+		fmt.Println("Tools requiring confirmation:")
+		for _, name := range builtIn {
+			fmt.Printf("  %s [built-in]\n", name)
+		}
+		for _, pattern := range configured {
+			fmt.Printf("  %s\n", pattern)
+		}
+		return nil
+	},
+}
+
+var toolConfirmAddCmd = &cobra.Command{
+	Use:   "add [pattern]",
+	Short: "Requires confirmation before running a tool (<server>__<tool> or <server>__*)",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		pattern := args[0]
+		serverName, err := validateConfirmPattern(pattern)
+		if err != nil {
+			return err
+		}
+
+		cfg, err := loadConfig()
+		if err != nil {
+			return fmt.Errorf("Could not load configuration: %w", err)
+		}
+
+		if serverName != internalServerName {
+			if _, ok := cfg.MCPServers[serverName]; !ok {
+				fmt.Printf("Warning: MCP server '%s' is not configured.\n", serverName)
+			}
+		}
+
+		if !addConfirmPattern(cfg, pattern) {
+			fmt.Printf("Confirmation rule '%s' already exists.\n", pattern)
+			return nil
+		}
+
+		if err := saveConfig(cfg); err != nil {
+			return fmt.Errorf("Error saving configuration: %w", err)
+		}
+
+		fmt.Printf("Confirmation rule '%s' added.\n", pattern)
+		return nil
+	},
+}
+
+var toolConfirmRemoveCmd = &cobra.Command{
+	Use:   "remove [pattern]",
+	Short: "Removes a tool confirmation rule",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		pattern := args[0]
+		cfg, err := loadConfig()
+		if err != nil {
+			return fmt.Errorf("Could not load configuration: %w", err)
+		}
+
+		if !removeConfirmPattern(cfg, pattern) {
+			fmt.Printf("Confirmation rule '%s' not found.\n", pattern)
+			return nil
+		}
+
+		if err := saveConfig(cfg); err != nil {
+			return fmt.Errorf("Error saving configuration: %w", err)
+		}
+
+		fmt.Printf("Confirmation rule '%s' removed.\n", pattern)
+		return nil
+	},
+}
+
 func init() {
 	// Add commands
+	toolConfirmCmd.AddCommand(toolConfirmListCmd, toolConfirmAddCmd, toolConfirmRemoveCmd)
 	toolCmd.AddCommand(toolListCmd)
 	toolCmd.AddCommand(toolEnableCmd)
 	toolCmd.AddCommand(toolDisableCmd)
+	toolCmd.AddCommand(toolConfirmCmd)
 }

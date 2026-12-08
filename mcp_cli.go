@@ -14,6 +14,7 @@ var (
 	mcpAddTransport string
 	mcpAddHeaders   []string
 	mcpAddTimeout   int
+	mcpAddConfirm   bool
 )
 
 // parseKeyValues parses KEY=VALUE pairs
@@ -148,11 +149,17 @@ Use ${VAR} in env/header values to reference environment variables instead of st
 			return fmt.Errorf("Server '%s' already exists (remove it first)", name)
 		}
 		cfg.MCPServers[name] = srv
+		if mcpAddConfirm {
+			addConfirmPattern(cfg, name+toolNameSeparator+"*")
+		}
 
 		if err := saveConfig(cfg); err != nil {
 			return fmt.Errorf("Error saving configuration: %w", err)
 		}
 		fmt.Printf("MCP-Server '%s' added.\n", name)
+		if mcpAddConfirm {
+			fmt.Printf("Confirmation rule '%s%s*' added.\n", name, toolNameSeparator)
+		}
 		if w := insecureURLWarning(srv); w != "" {
 			fmt.Printf("Warning: %s\n", w)
 		}
@@ -174,6 +181,14 @@ var mcpRemoveCmd = &cobra.Command{
 			return fmt.Errorf("Server '%s' not found", name)
 		}
 		delete(cfg.MCPServers, name)
+		prefix := name + toolNameSeparator
+		var remainingConfirm []string
+		for _, pattern := range cfg.ConfirmTools {
+			if !strings.HasPrefix(pattern, prefix) {
+				remainingConfirm = append(remainingConfirm, pattern)
+			}
+		}
+		cfg.ConfirmTools = remainingConfirm
 		if err := saveConfig(cfg); err != nil {
 			return fmt.Errorf("Error saving configuration: %w", err)
 		}
@@ -237,6 +252,7 @@ func init() {
 	mcpAddCmd.Flags().StringVar(&mcpAddTransport, "transport", "", "Transport of a remote server: http (default) or sse")
 	mcpAddCmd.Flags().StringArrayVarP(&mcpAddHeaders, "header", "H", nil, "HTTP header KEY=VALUE for remote servers (repeatable, ${VAR} is expanded at start)")
 	mcpAddCmd.Flags().IntVar(&mcpAddTimeout, "timeout", 0, "Timeout in seconds for connection and tool calls (default 30)")
+	mcpAddCmd.Flags().BoolVar(&mcpAddConfirm, "confirm", false, "Require user confirmation before running any tool from this server")
 
 	mcpCmd.AddCommand(mcpListCmd, mcpAddCmd, mcpRemoveCmd, mcpEnableCmd, mcpDisableCmd)
 	rootCmd.AddCommand(mcpCmd)

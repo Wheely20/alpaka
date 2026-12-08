@@ -110,8 +110,17 @@ alpaka mcp add github -e GITHUB_PERSONAL_ACCESS_TOKEN='${GITHUB_TOKEN}' -- npx -
 # remote server (streamable HTTP, or --transport sse for the legacy protocol)
 alpaka mcp add remote --url https://example.com/mcp -H 'Authorization=Bearer ${TOKEN}' --timeout 60
 
+# require confirmation before running any tool from a server
+alpaka mcp add remote --url https://example.com/mcp --confirm
+
 alpaka mcp list
 alpaka mcp disable github   # also: enable, remove
+
+# manage per-tool or per-server confirmation rules
+alpaka tool confirm list
+alpaka tool confirm add github__create_issue
+alpaka tool confirm add 'remote__*'
+alpaka tool confirm remove 'remote__*'
 ```
 
 - Use `${VAR}` in `env` and header values so secrets stay out of the config. A server whose variables are not set is skipped with a warning.
@@ -123,6 +132,7 @@ alpaka mcp disable github   # also: enable, remove
 |---|---|---|
 | `mcp_timeout` | `30` | Seconds for connecting and for each tool call (per server: `timeout`, or env `ALPAKA_MCP_TIMEOUT`) |
 | `mcp_max_result_chars` | `16000` | Maximum length of a tool result passed to the model, longer results are truncated |
+| `confirm_tools` | `[]` | Tool patterns (`server__tool` or `server__*`) requiring user confirmation before execution |
 
 ## 📁 Directory Structure
 
