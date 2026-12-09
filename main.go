@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 // initAlpakaDir stellt sicher, dass die grundlegende Ordnerstruktur existiert
@@ -300,7 +301,12 @@ func runModel(modelName string, ctxSize int, systemPrompt string) error {
 		fmt.Printf("MCP Tools active (%d tools loaded from %d servers)\n", len(tools), len(mcpClients))
 	}
 
-	// Originale llama.cpp ASCII-Art
+	// 5. Chat starten (TUI wenn interaktives Terminal, sonst Fallback)
+	if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
+		return startChatTUI(ctx, "http://127.0.0.1:8081", modelName, &mcpClients, systemPrompt, tools)
+	}
+
+	// Fallback für nicht-interaktive Terminals (Pipes etc.)
 	asciiArt := `
  █████╗ ██╗     ██████╗  █████╗ ██╗  ██╗ █████╗ 
 ██╔══██╗██║     ██╔══██╗██╔══██╗██║ ██╔╝██╔══██╗
@@ -321,7 +327,6 @@ func runModel(modelName string, ctxSize int, systemPrompt string) error {
 	fmt.Println("  /exit or Ctrl+C   stop or exit")
 	fmt.Println("  /clear            clear the chat history")
 
-	// 5. Chat starten
 	startTerminalChat(ctx, "http://127.0.0.1:8081", mcpClients, systemPrompt, tools)
 
 	return nil

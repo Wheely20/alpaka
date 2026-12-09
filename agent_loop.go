@@ -54,7 +54,43 @@ type Usage struct {
 	CompletionTokens int `json:"completion_tokens"`
 }
 
+type streamCallbacks struct {
+	onToken        func(token string)
+	onTurnEnd      func(content string)
+	onToolStart    func(toolName string)
+	onToolDenied   func(toolName string)
+	onUsage        func(promptSpeed, genSpeed float64)
+	onConfirmTool  func(toolName, argumentsJSON string) bool
+	onWarning      func(msg string)
+}
+
 func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL string, mcpClients map[string]*mcpConnection, history []ChatMessage, availableTools []interface{}) ([]ChatMessage, error) {
+	return sendToModelWithCallbacks(ctx, serverURL, mcpClients, history, availableTools, streamCallbacks{
+		onToken: func(token string) {
+			fmt.Print(token)
+		},
+		onTurnEnd: func(_ string) {
+			fmt.Println()
+		},
+		onToolStart: func(toolName string) {
+			fmt.Printf("[Using Tool: %s...]\n", toolName)
+		},
+		onToolDenied: func(_ string) {
+			fmt.Println("\033[31m[Execution denied by user]\033[0m")
+		},
+		onUsage: func(promptSpeed, genSpeed float64) {
+			fmt.Printf("\n\033[35m[ Prompt: %.1f t/s | Generation: %.1f t/s ]\033[0m\n", promptSpeed, genSpeed)
+		},
+		onConfirmTool: func(toolName, argumentsJSON string) bool {
+			return promptToolConfirmation(reader, toolName, argumentsJSON)
+		},
+		onWarning: func(msg string) {
+			fmt.Println(msg)
+		},
+	})
+}
+
+func sendToModelWithCallbacks(ctx context.Context, serverURL string, mcpClients map[string]*mcpConnection, history []ChatMessage, availableTools []interface{}, cb streamCallbacks) ([]ChatMessage, error) {
 	// 1. prepare the request body for the API
 	reqData := map[string]interface{}{
 		"model":    "default",
@@ -93,6 +129,7 @@ func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL s
 
 	// 2. read the response line by line (streaming)
 	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	var fullContent string
 	var finalFinishReason string
 	var accumulatedToolCalls []ToolCall
@@ -134,13 +171,15 @@ func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL s
 				finalFinishReason = choice.FinishReason
 			}
 
-			// a) Text direkt ins Terminal drucken
+			// a) Text weiterreichen
 			if choice.Delta.Content != "" {
 				// time of the first token
 				if firstTokenTime.IsZero() {
 					firstTokenTime = time.Now()
 				}
-				fmt.Print(choice.Delta.Content)
+				if cb.onToken != nil {
+					cb.onToken(choice.Delta.Content)
+				}
 				fullContent += choice.Delta.Content
 			}
 
@@ -172,18 +211,25 @@ func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL s
 	if err := scanner.Err(); err != nil {
 		return history, err
 	}
-	fmt.Println() // Zeilenumbruch nach der fertigen Antwort
+	if cb.onTurnEnd != nil {
+		cb.onTurnEnd(fullContent)
+	}
 
-	// --- PRINT STATS ---
+	// --- STATS ---
 	if finalUsage != nil && !firstTokenTime.IsZero() {
 		promptSecs := firstTokenTime.Sub(startTime).Seconds()
 		genSecs := time.Since(firstTokenTime).Seconds()
 
-		promptSpeed := float64(finalUsage.PromptTokens) / promptSecs
-		genSpeed := float64(finalUsage.CompletionTokens) / genSecs
-
-		// \033[35m ANSI Farbcode für Magenta/Pink
-		fmt.Printf("\n\033[35m[ Prompt: %.1f t/s | Generation: %.1f t/s ]\033[0m\n", promptSpeed, genSpeed)
+		var promptSpeed, genSpeed float64
+		if promptSecs > 0 {
+			promptSpeed = float64(finalUsage.PromptTokens) / promptSecs
+		}
+		if genSecs > 0 {
+			genSpeed = float64(finalUsage.CompletionTokens) / genSecs
+		}
+		if cb.onUsage != nil {
+			cb.onUsage(promptSpeed, genSpeed)
+		}
 	}
 
 	// 3. Add the model's response to the history
@@ -197,22 +243,32 @@ func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL s
 	// --- AGENTIC LOOP ---
 	if finalFinishReason == "tool_calls" && len(accumulatedToolCalls) > 0 {
 		cfg, cfgErr := loadConfig()
-		if cfgErr != nil {
-			fmt.Printf("Warning: could not load config, 'confirm_tools' may not apply: %v\n", cfgErr)
+		if cfgErr != nil && cb.onWarning != nil {
+			cb.onWarning(fmt.Sprintf("Warning: could not load config, 'confirm_tools' may not apply: %v", cfgErr))
 		}
 		for _, toolCall := range accumulatedToolCalls {
 			var toolResultString string
 
 			if requiresToolConfirmation(toolCall.Function.Name, cfg) {
-				if !promptToolConfirmation(reader, toolCall.Function.Name, toolCall.Function.Arguments) {
-					fmt.Println("\033[31m[Execution denied by user]\033[0m")
+				allowed := false
+				if cb.onConfirmTool != nil {
+					allowed = cb.onConfirmTool(toolCall.Function.Name, toolCall.Function.Arguments)
+				}
+				if !allowed {
+					if cb.onToolDenied != nil {
+						cb.onToolDenied(toolCall.Function.Name)
+					}
 					toolResultString = "Tool error: The user denied the execution of this command."
 				} else {
-					fmt.Printf("[Using Tool: %s...]\n", toolCall.Function.Name)
+					if cb.onToolStart != nil {
+						cb.onToolStart(toolCall.Function.Name)
+					}
 					toolResultString = executeLocalTool(ctx, mcpClients, toolCall.Function.Name, toolCall.Function.Arguments)
 				}
 			} else {
-				fmt.Printf("[Using Tool: %s...]\n", toolCall.Function.Name)
+				if cb.onToolStart != nil {
+					cb.onToolStart(toolCall.Function.Name)
+				}
 				toolResultString = executeLocalTool(ctx, mcpClients, toolCall.Function.Name, toolCall.Function.Arguments)
 			}
 
@@ -225,7 +281,7 @@ func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL s
 		}
 
 		// Rekursion für die Folge-Antwort nach der Tool-Ausführung
-		return sendToModelWithTools(ctx, reader, serverURL, mcpClients, history, availableTools)
+		return sendToModelWithCallbacks(ctx, serverURL, mcpClients, history, availableTools, cb)
 	}
 
 	return history, nil

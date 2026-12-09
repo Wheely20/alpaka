@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -9,11 +10,18 @@ import (
 	"alpaka/tools"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 var toolCmd = &cobra.Command{
 	Use:   "tool",
-	Short: "Manages native MCP tools",
+	Short: "Manages native MCP tools (interactive TUI when run without subcommand)",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
+			return startToolManagerTUI()
+		}
+		return cmd.Help()
+	},
 }
 
 var toolListCmd = &cobra.Command{
