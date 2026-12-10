@@ -653,11 +653,11 @@ var selfupdateCmd = &cobra.Command{
 func init() {
 	rootCmd.CompletionOptions.DisableDefaultCmd = true
 
-	runCmd.Flags().IntVarP(&ctxSize, "ctx", "c", 2048, "Sets the maximum context size")
+	runCmd.Flags().IntVarP(&ctxSize, "ctx", "c", 8192, "Sets the maximum context size")
 	runCmd.Flags().StringVarP(&sysPrompt, "sys", "s", "", "Defines a custom system prompt for the AI")
 	runCmd.Flags().StringVarP(&personaName, "persona", "p", "", "Use a pre-defined persona")
 
-	serveCmd.Flags().IntVarP(&ctxSize, "ctx", "c", 2048, "Sets the maximum context size")
+	serveCmd.Flags().IntVarP(&ctxSize, "ctx", "c", 8192, "Sets the maximum context size")
 	serveCmd.Flags().IntVarP(&serverPort, "port", "p", 8080, "Port for the local server")
 
 	rootCmd.AddCommand(runCmd)

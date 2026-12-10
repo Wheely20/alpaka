@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"sort"
@@ -127,6 +128,11 @@ func sendToModelWithCallbacks(ctx context.Context, serverURL string, mcpClients 
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode >= 400 {
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		return history, formatServerHTTPError(resp.StatusCode, bodyBytes)
+	}
+
 	// 2. read the response line by line (streaming)
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -214,6 +220,9 @@ func sendToModelWithCallbacks(ctx context.Context, serverURL string, mcpClients 
 	if cb.onTurnEnd != nil {
 		cb.onTurnEnd(fullContent)
 	}
+	if finalFinishReason == "length" && cb.onWarning != nil {
+		cb.onWarning("[Response truncated: context limit reached. Try /clear or restart with a larger --ctx value.]")
+	}
 
 	// --- STATS ---
 	if finalUsage != nil && !firstTokenTime.IsZero() {
@@ -285,6 +294,27 @@ func sendToModelWithCallbacks(ctx context.Context, serverURL string, mcpClients 
 	}
 
 	return history, nil
+}
+
+func formatServerHTTPError(statusCode int, body []byte) error {
+	var apiErr struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &apiErr); err == nil && apiErr.Error.Message != "" {
+		msg := strings.TrimSpace(apiErr.Error.Message)
+		if apiErr.Error.Type == "exceed_context_size_error" || strings.Contains(strings.ToLower(msg), "exceeds the available context size") {
+			return fmt.Errorf("context limit exceeded (%s). Try /clear or restart with a larger --ctx value (e.g. -c 16384)", msg)
+		}
+		return fmt.Errorf("server error (HTTP %d): %s", statusCode, msg)
+	}
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed != "" {
+		return fmt.Errorf("server error (HTTP %d): %s", statusCode, trimmed)
+	}
+	return fmt.Errorf("server error (HTTP %d %s)", statusCode, http.StatusText(statusCode))
 }
 
 // executeLocalTool schickt den Tool-Call an den laufenden MCP-Server
