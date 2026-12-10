@@ -8,8 +8,8 @@ import (
 
 	"alpaka/tools"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 )
 
 type toolItemKind int
@@ -273,13 +273,13 @@ func (m toolManagerModel) Init() tea.Cmd { return nil }
 
 func (m toolManagerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "up", "k":
 			m.state.MoveUp()
 		case "down", "j":
 			m.state.MoveDown()
-		case " ":
+		case "space", " ":
 			m.state.ToggleEnabled()
 		case "c":
 			m.state.ToggleConfirm()
@@ -299,8 +299,8 @@ func (m toolManagerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m toolManagerModel) View() string {
-	return tmBoxStyle.Render(m.state.Render("🦙 Alpaka Tool & MCP Manager")) + "\n"
+func (m toolManagerModel) View() tea.View {
+	return tea.NewView(tmBoxStyle.Render(m.state.Render("🦙 Alpaka Tool & MCP Manager")) + "\n")
 }
 
 func startToolManagerTUI() error {

@@ -3,16 +3,20 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
+	"unicode"
 
-	"github.com/charmbracelet/bubbles/spinner"
-	"github.com/charmbracelet/bubbles/textarea"
-	"github.com/charmbracelet/bubbles/viewport"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/glamour"
-	"github.com/charmbracelet/glamour/styles"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textarea"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/glamour/v2"
+	"charm.land/glamour/v2/styles"
+	"charm.land/lipgloss/v2"
+	"github.com/atotto/clipboard"
+	"github.com/charmbracelet/x/ansi"
 )
 
 type chatMode int
@@ -37,6 +41,165 @@ type chatEntry struct {
 	kind     entryKind
 	raw      string
 	rendered string
+}
+
+// chatSelection tracks an in-app mouse text selection in content coordinates
+// (row = line index in viewport content, col = visible cell column).
+type chatSelection struct {
+	anchorRow int
+	anchorCol int
+	curRow    int
+	curCol    int
+	dragging  bool
+	hasRange  bool
+
+	lastClickAt  time.Time
+	lastClickRow int
+	lastClickCol int
+}
+
+func (s *chatSelection) clear() {
+	s.dragging = false
+	s.hasRange = false
+}
+
+func (s chatSelection) ordered() (startRow, startCol, endRow, endCol int) {
+	if s.anchorRow < s.curRow || (s.anchorRow == s.curRow && s.anchorCol <= s.curCol) {
+		return s.anchorRow, s.anchorCol, s.curRow, s.curCol
+	}
+	return s.curRow, s.curCol, s.anchorRow, s.anchorCol
+}
+
+func selectionBoundsForRow(s chatSelection, row, lineWidth int) (left, right int, ok bool) {
+	if !s.hasRange {
+		return 0, 0, false
+	}
+	startRow, startCol, endRow, endCol := s.ordered()
+	if row < startRow || row > endRow {
+		return 0, 0, false
+	}
+	switch {
+	case startRow == endRow:
+		left, right = startCol, endCol
+	case row == startRow:
+		left, right = startCol, lineWidth
+	case row == endRow:
+		left, right = 0, endCol
+	default:
+		left, right = 0, lineWidth
+	}
+	if left < 0 {
+		left = 0
+	}
+	if right > lineWidth {
+		right = lineWidth
+	}
+	if right <= left {
+		return 0, 0, false
+	}
+	return left, right, true
+}
+
+func applySelectionHighlight(content string, s chatSelection) string {
+	if !s.hasRange || content == "" {
+		return content
+	}
+	lines := strings.Split(content, "\n")
+	startRow, _, endRow, _ := s.ordered()
+	if startRow < 0 {
+		startRow = 0
+	}
+	if endRow >= len(lines) {
+		endRow = len(lines) - 1
+	}
+	for r := startRow; r <= endRow; r++ {
+		line := lines[r]
+		w := ansi.StringWidth(line)
+		left, right, ok := selectionBoundsForRow(s, r, w)
+		if !ok {
+			continue
+		}
+		before := ansi.Cut(line, 0, left)
+		mid := ansi.Cut(line, left, right)
+		after := ansi.Cut(line, right, w)
+		lines[r] = before + chatSelStyle.Render(ansi.Strip(mid)) + after
+	}
+	return strings.Join(lines, "\n")
+}
+
+func extractSelectedText(content string, s chatSelection) string {
+	if !s.hasRange || content == "" {
+		return ""
+	}
+	lines := strings.Split(content, "\n")
+	startRow, _, endRow, _ := s.ordered()
+	if startRow < 0 {
+		startRow = 0
+	}
+	if endRow >= len(lines) {
+		endRow = len(lines) - 1
+	}
+	var out []string
+	for r := startRow; r <= endRow; r++ {
+		plain := ansi.Strip(lines[r])
+		w := ansi.StringWidth(plain)
+		left, right, ok := selectionBoundsForRow(s, r, w)
+		if !ok {
+			if r > startRow && r < endRow {
+				out = append(out, "")
+			}
+			continue
+		}
+		seg := ansi.Cut(plain, left, right)
+		if r < endRow {
+			seg = strings.TrimRight(seg, " ")
+		}
+		out = append(out, seg)
+	}
+	return strings.Join(out, "\n")
+}
+
+func wordBoundsAtCol(line string, col int) (left, right int, ok bool) {
+	plain := ansi.Strip(line)
+	runes := []rune(plain)
+	if len(runes) == 0 {
+		return 0, 0, false
+	}
+
+	// Map display column to rune index
+	curCol := 0
+	runeIdx := -1
+	for i, r := range runes {
+		rw := ansi.StringWidth(string(r))
+		if col >= curCol && col < curCol+rw {
+			runeIdx = i
+			break
+		}
+		curCol += rw
+	}
+	if runeIdx < 0 {
+		return 0, 0, false
+	}
+
+	isWord := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.' || r == '/'
+	}
+	if !isWord(runes[runeIdx]) {
+		return 0, 0, false
+	}
+
+	start := runeIdx
+	for start > 0 && isWord(runes[start-1]) {
+		start--
+	}
+	end := runeIdx + 1
+	for end < len(runes) && isWord(runes[end]) {
+		end++
+	}
+
+	left = ansi.StringWidth(string(runes[:start]))
+	right = ansi.StringWidth(string(runes[:end]))
+	return left, right, right > left
 }
 
 // Bubbletea messages from the background streaming goroutine
@@ -72,28 +235,30 @@ type chatTUIModel struct {
 	availTools []interface{}
 	history    []ChatMessage
 
-	program       *tea.Program
-	glamourStyle  string
-	mdRenderer    *glamour.TermRenderer
-	viewport      viewport.Model
-	textarea      textarea.Model
-	spinner       spinner.Model
-	width         int
-	height        int
-	ready         bool
-	mode          chatMode
-	entries       []chatEntry
-	streaming     bool
-	cancelTurn    context.CancelFunc
-	streamBuf     string
-	streamRender  string
-	lastRenderAt  time.Time
-	activeTool    string
-	lastUsage     string
-	pendingConf   *confirmRequestMsg
-	toolMgr       toolManagerState
-	toolMgrCfg    *Config
-	reloadingMCP  bool
+	program      *tea.Program
+	glamourStyle string
+	mdRenderer   *glamour.TermRenderer
+	viewport     viewport.Model
+	textarea     textarea.Model
+	spinner      spinner.Model
+	width        int
+	height       int
+	ready        bool
+	mode         chatMode
+	entries      []chatEntry
+	plainContent string
+	sel          chatSelection
+	streaming    bool
+	cancelTurn   context.CancelFunc
+	streamBuf    string
+	streamRender string
+	lastRenderAt time.Time
+	activeTool   string
+	lastUsage    string
+	pendingConf  *confirmRequestMsg
+	toolMgr      toolManagerState
+	toolMgrCfg   *Config
+	reloadingMCP bool
 }
 
 var (
@@ -104,6 +269,7 @@ var (
 	chatErrStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
 	chatStatusStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
 	chatStatsStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("177"))
+	chatSelStyle    = lipgloss.NewStyle().Background(lipgloss.Color("#2563eb")).Foreground(lipgloss.Color("#ffffff"))
 	chatInputBorder = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("63")).Padding(0, 1)
 	chatConfBox     = lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(lipgloss.Color("196")).Padding(1, 2)
 )
@@ -112,8 +278,8 @@ func newChatTUIModel(ctx context.Context, serverURL, modelName, sysPrompt string
 	ta := textarea.New()
 	ta.Placeholder = "Type a message... (Enter to send, Alt+Enter for newline, /tools, /clear, /exit)"
 	ta.Focus()
-	ta.SetPromptFunc(2, func(lineIdx int) string {
-		if lineIdx == 0 {
+	ta.SetPromptFunc(2, func(info textarea.PromptInfo) string {
+		if info.LineNumber == 0 {
 			return "> "
 		}
 		return "  "
@@ -121,8 +287,14 @@ func newChatTUIModel(ctx context.Context, serverURL, modelName, sysPrompt string
 	ta.CharLimit = 0
 	ta.SetHeight(3)
 	ta.ShowLineNumbers = false
-	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
-	ta.FocusedStyle.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Bold(true)
+
+	taStyles := textarea.DefaultDarkStyles()
+	if glamourStyle == "light" {
+		taStyles = textarea.DefaultLightStyles()
+	}
+	taStyles.Focused.CursorLine = lipgloss.NewStyle()
+	taStyles.Focused.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Bold(true)
+	ta.SetStyles(taStyles)
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
@@ -210,7 +382,7 @@ func (m *chatTUIModel) renderMarkdown(text string) string {
 }
 
 func (m *chatTUIModel) renderEntry(e chatEntry) string {
-	wrapWidth := m.viewport.Width - 2
+	wrapWidth := m.viewport.Width() - 2
 	if wrapWidth < 20 {
 		wrapWidth = 20
 	}
@@ -240,6 +412,17 @@ func (m *chatTUIModel) rerenderAllEntries() {
 	}
 }
 
+func (m *chatTUIModel) syncViewportHighlight() {
+	if !m.ready {
+		return
+	}
+	if m.sel.hasRange {
+		m.viewport.SetContent(applySelectionHighlight(m.plainContent, m.sel))
+	} else {
+		m.viewport.SetContent(m.plainContent)
+	}
+}
+
 func (m *chatTUIModel) refreshViewport(autoScroll bool) {
 	if !m.ready {
 		return
@@ -260,9 +443,17 @@ func (m *chatTUIModel) refreshViewport(autoScroll bool) {
 		parts = append(parts, rendered)
 	}
 
-	m.viewport.SetContent(strings.Join(parts, "\n\n"))
+	m.plainContent = strings.Join(parts, "\n\n")
+	m.syncViewportHighlight()
 	if autoScroll && atBottom {
 		m.viewport.GotoBottom()
+	}
+}
+
+func (m *chatTUIModel) clearSelection() {
+	if m.sel.hasRange || m.sel.dragging {
+		m.sel.clear()
+		m.syncViewportHighlight()
 	}
 }
 
@@ -284,13 +475,15 @@ func (m *chatTUIModel) resizeLayout() {
 	m.textarea.SetWidth(taWidth)
 
 	if !m.ready {
-		m.viewport = viewport.New(m.width, vpHeight)
+		m.viewport = viewport.New(viewport.WithWidth(m.width), viewport.WithHeight(vpHeight))
 		m.ready = true
 	} else {
-		m.viewport.Width = m.width
-		m.viewport.Height = vpHeight
+		m.viewport.SetWidth(m.width)
+		m.viewport.SetHeight(vpHeight)
 	}
 
+	// Re-wrapping changes line coordinates, so clear any stale selection.
+	m.sel.clear()
 	m.initRenderer(m.width)
 	m.rerenderAllEntries()
 	m.refreshViewport(true)
@@ -401,6 +594,21 @@ func (m *chatTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 
 	switch msg := msg.(type) {
+	case tea.BackgroundColorMsg:
+		newStyle := "dark"
+		if !msg.IsDark() {
+			newStyle = "light"
+		}
+		if newStyle != m.glamourStyle {
+			m.glamourStyle = newStyle
+			if m.ready {
+				m.initRenderer(m.width)
+				m.rerenderAllEntries()
+				m.refreshViewport(false)
+			}
+		}
+		return m, nil
+
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -458,6 +666,7 @@ func (m *chatTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case confirmRequestMsg:
 		req := msg
 		m.pendingConf = &req
+		m.clearSelection()
 		m.mode = chatModeConfirm
 		return m, nil
 
@@ -496,7 +705,7 @@ func (m *chatTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshViewport(true)
 		return m, nil
 
-	case tea.MouseMsg:
+	case tea.MouseWheelMsg:
 		if m.mode == chatModeNormal && m.ready {
 			var cmd tea.Cmd
 			m.viewport, cmd = m.viewport.Update(msg)
@@ -504,7 +713,25 @@ func (m *chatTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case tea.KeyMsg:
+	case tea.MouseClickMsg:
+		if m.mode == chatModeNormal && m.ready {
+			return m.handleMouseClick(msg)
+		}
+		return m, nil
+
+	case tea.MouseMotionMsg:
+		if m.mode == chatModeNormal && m.ready {
+			return m.handleMouseMotion(msg)
+		}
+		return m, nil
+
+	case tea.MouseReleaseMsg:
+		if m.mode == chatModeNormal && m.ready {
+			return m.handleMouseRelease(msg)
+		}
+		return m, nil
+
+	case tea.KeyPressMsg:
 		switch m.mode {
 		case chatModeConfirm:
 			return m.handleConfirmKey(msg)
@@ -518,7 +745,113 @@ func (m *chatTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-func (m *chatTUIModel) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *chatTUIModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
+	if msg.Button != tea.MouseLeft {
+		m.clearSelection()
+		return m, nil
+	}
+	if msg.Y < 0 || msg.Y >= m.viewport.Height() {
+		m.clearSelection()
+		return m, nil
+	}
+
+	row := msg.Y + m.viewport.YOffset()
+	col := msg.X
+	now := time.Now()
+
+	// Double-click selects the word under the cursor.
+	if now.Sub(m.sel.lastClickAt) < 400*time.Millisecond && row == m.sel.lastClickRow && col == m.sel.lastClickCol {
+		lines := strings.Split(m.plainContent, "\n")
+		if row >= 0 && row < len(lines) {
+			if left, right, ok := wordBoundsAtCol(lines[row], col); ok {
+				m.sel.anchorRow = row
+				m.sel.anchorCol = left
+				m.sel.curRow = row
+				m.sel.curCol = right
+				m.sel.dragging = false
+				m.sel.hasRange = true
+				m.sel.lastClickAt = time.Time{}
+				m.syncViewportHighlight()
+				return m, nil
+			}
+		}
+	}
+
+	m.sel.lastClickAt = now
+	m.sel.lastClickRow = row
+	m.sel.lastClickCol = col
+	m.sel.anchorRow = row
+	m.sel.anchorCol = col
+	m.sel.curRow = row
+	m.sel.curCol = col
+	m.sel.dragging = true
+	m.sel.hasRange = false
+	m.syncViewportHighlight()
+	return m, nil
+}
+
+func (m *chatTUIModel) handleMouseMotion(msg tea.MouseMotionMsg) (tea.Model, tea.Cmd) {
+	if !m.sel.dragging {
+		return m, nil
+	}
+	y := msg.Y
+	if y < 0 {
+		m.viewport.ScrollUp(1)
+		y = 0
+	} else if y >= m.viewport.Height() {
+		m.viewport.ScrollDown(1)
+		y = m.viewport.Height() - 1
+	}
+	x := msg.X
+	if x < 0 {
+		x = 0
+	}
+	if x > m.width {
+		x = m.width
+	}
+
+	m.sel.curRow = y + m.viewport.YOffset()
+	m.sel.curCol = x
+	m.sel.hasRange = m.sel.anchorRow != m.sel.curRow || m.sel.anchorCol != m.sel.curCol
+	m.syncViewportHighlight()
+	return m, nil
+}
+
+func (m *chatTUIModel) handleMouseRelease(msg tea.MouseReleaseMsg) (tea.Model, tea.Cmd) {
+	if !m.sel.dragging {
+		return m, nil
+	}
+	y := msg.Y
+	if y < 0 {
+		y = 0
+	} else if y >= m.viewport.Height() {
+		y = m.viewport.Height() - 1
+	}
+	x := msg.X
+	if x < 0 {
+		x = 0
+	}
+	if x > m.width {
+		x = m.width
+	}
+	m.sel.curRow = y + m.viewport.YOffset()
+	m.sel.curCol = x
+	m.sel.dragging = false
+	m.sel.hasRange = m.sel.anchorRow != m.sel.curRow || m.sel.anchorCol != m.sel.curCol
+	m.syncViewportHighlight()
+	return m, nil
+}
+
+func (m *chatTUIModel) copySelectionCmd() tea.Cmd {
+	text := extractSelectedText(m.plainContent, m.sel)
+	if text == "" {
+		return nil
+	}
+	_ = clipboard.WriteAll(text)
+	return tea.SetClipboard(text)
+}
+
+func (m *chatTUIModel) handleConfirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.pendingConf == nil {
 		m.mode = chatModeNormal
 		return m, nil
@@ -543,13 +876,13 @@ func (m *chatTUIModel) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *chatTUIModel) handleToolsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *chatTUIModel) handleToolsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "up", "k":
 		m.toolMgr.MoveUp()
 	case "down", "j":
 		m.toolMgr.MoveDown()
-	case " ":
+	case "space", " ":
 		m.toolMgr.ToggleEnabled()
 	case "c":
 		m.toolMgr.ToggleConfirm()
@@ -572,9 +905,18 @@ func (m *chatTUIModel) handleToolsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *chatTUIModel) handleChatKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
+func (m *chatTUIModel) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch strings.ToLower(msg.Keystroke()) {
+	case "super+c", "meta+c", "ctrl+shift+c":
+		if m.sel.hasRange {
+			return m, m.copySelectionCmd()
+		}
+		return m, nil
+
 	case "ctrl+c":
+		if m.sel.hasRange {
+			return m, m.copySelectionCmd()
+		}
 		if m.streaming && m.cancelTurn != nil {
 			m.cancelTurn()
 			return m, nil
@@ -582,22 +924,28 @@ func (m *chatTUIModel) handleChatKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case "esc":
+		if m.sel.hasRange {
+			m.clearSelection()
+			return m, nil
+		}
 		if m.streaming && m.cancelTurn != nil {
 			m.cancelTurn()
 			return m, nil
 		}
 		return m, nil
 
-	case "pgup", "pgdown":
+	case "pgup", "pgdown", "ctrl+u", "ctrl+d":
 		var cmd tea.Cmd
 		m.viewport, cmd = m.viewport.Update(msg)
 		return m, cmd
 
 	case "alt+enter", "ctrl+j":
+		m.clearSelection()
 		m.textarea.InsertString("\n")
 		return m, nil
 
 	case "enter":
+		m.clearSelection()
 		if m.streaming || m.reloadingMCP {
 			return m, nil
 		}
@@ -641,58 +989,63 @@ func (m *chatTUIModel) handleChatKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.spinner.Tick
 	}
 
+	// Typing clears any active selection.
+	m.clearSelection()
 	var cmd tea.Cmd
 	m.textarea, cmd = m.textarea.Update(msg)
 	return m, cmd
 }
 
-func (m *chatTUIModel) View() string {
-	if !m.ready {
-		return "Initializing Alpaka TUI..."
-	}
-
-	if m.mode == chatModeTools {
+func (m *chatTUIModel) View() tea.View {
+	var content string
+	switch {
+	case !m.ready:
+		content = "Initializing Alpaka..."
+	case m.mode == chatModeTools:
 		box := tmBoxStyle.Render(m.toolMgr.Render("🦙 Alpaka Tool & MCP Manager"))
-		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
-	}
-
-	if m.mode == chatModeConfirm && m.pendingConf != nil {
+		content = lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
+	case m.mode == chatModeConfirm && m.pendingConf != nil:
 		prompt := strings.TrimSpace(formatConfirmationPrompt(m.pendingConf.toolName, m.pendingConf.argsJSON))
 		body := prompt + "\n\n" + tmTitleStyle.Render("Allow execution? [y/N]")
 		box := chatConfBox.MaxWidth(m.width - 4).Render(body)
-		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
-	}
-
-	var status string
-	switch {
-	case m.reloadingMCP:
-		status = m.spinner.View() + " Reloading MCP tools..."
-	case m.streaming && m.activeTool != "":
-		status = m.spinner.View() + fmt.Sprintf(" Running tool %s... (Esc to cancel)", m.activeTool)
-	case m.streaming:
-		status = m.spinner.View() + " Generating... (Esc to cancel)"
+		content = lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
 	default:
-		left := chatStatusStyle.Render(fmt.Sprintf("Model: %s • Tools: %d • PgUp/PgDn scroll • /tools • /clear • /exit", m.modelName, len(m.availTools)))
-		if m.lastUsage != "" {
-			status = left + "  " + chatStatsStyle.Render(m.lastUsage)
-		} else {
-			status = left
+		var status string
+		switch {
+		case m.reloadingMCP:
+			status = m.spinner.View() + " Reloading MCP tools..."
+		case m.streaming && m.activeTool != "":
+			status = m.spinner.View() + fmt.Sprintf(" Running tool %s... (Esc to cancel)", m.activeTool)
+		case m.streaming:
+			status = m.spinner.View() + " Generating... (Esc to cancel)"
+		default:
+			left := chatStatusStyle.Render(fmt.Sprintf("Model: %s • Tools: %d", m.modelName, len(m.availTools)))
+			if m.lastUsage != "" {
+				status = left + "  " + chatStatsStyle.Render(m.lastUsage)
+			} else {
+				status = left
+			}
 		}
+
+		inputBox := chatInputBorder.Width(m.width - 2).Render(m.textarea.View())
+		content = fmt.Sprintf("%s\n\n%s\n%s", m.viewport.View(), status, inputBox)
 	}
 
-	inputBox := chatInputBorder.Width(m.width - 2).Render(m.textarea.View())
-	return fmt.Sprintf("%s\n%s\n%s", m.viewport.View(), status, inputBox)
+	v := tea.NewView(content)
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	return v
 }
 
 func startChatTUI(ctx context.Context, serverURL, modelName string, mcpClients *map[string]*mcpConnection, sysPrompt string, availableTools []interface{}) error {
-	// Detect dark/light theme before Bubbletea takes over stdin/stdout so OSC queries don't leak.
+	// Detect dark/light theme before Bubbletea takes over stdin/stdout.
 	style := "dark"
-	if !lipgloss.HasDarkBackground() {
+	if !lipgloss.HasDarkBackground(os.Stdin, os.Stdout) {
 		style = "light"
 	}
 
 	m := newChatTUIModel(ctx, serverURL, modelName, sysPrompt, mcpClients, availableTools, style)
-	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	p := tea.NewProgram(m)
 	m.program = p
 
 	_, err := p.Run()

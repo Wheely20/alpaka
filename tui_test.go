@@ -7,7 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func TestToolManagerStateToggleAndApply(t *testing.T) {
@@ -114,16 +115,22 @@ func TestChatTUIMarkdownAndFlow(t *testing.T) {
 		t.Fatalf("expected welcome + assistant entry, got %d", len(m.entries))
 	}
 
+	// View must declare AltScreen + MouseModeCellMotion
+	v := m.View()
+	if !v.AltScreen || v.MouseMode != tea.MouseModeCellMotion {
+		t.Errorf("expected AltScreen=true and MouseModeCellMotion, got AltScreen=%v MouseMode=%v", v.AltScreen, v.MouseMode)
+	}
+
 	// Confirmation flow: allow
 	replyAllow := make(chan bool, 1)
 	m.Update(confirmRequestMsg{toolName: "alpaka__execute_terminal", argsJSON: `{"command":"ls"}`, reply: replyAllow})
 	if m.mode != chatModeConfirm {
 		t.Fatalf("expected chatModeConfirm, got %v", m.mode)
 	}
-	if !strings.Contains(m.View(), "Allow execution?") {
+	if !strings.Contains(m.View().Content, "Allow execution?") {
 		t.Error("expected confirmation view to ask for approval")
 	}
-	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	if got := <-replyAllow; !got {
 		t.Error("expected 'y' to allow tool execution")
 	}
@@ -134,26 +141,100 @@ func TestChatTUIMarkdownAndFlow(t *testing.T) {
 	// Confirmation flow: deny on Esc
 	replyDeny := make(chan bool, 1)
 	m.Update(confirmRequestMsg{toolName: "alpaka__execute_terminal", argsJSON: `{"command":"rm -rf /"}`, reply: replyDeny})
-	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	if got := <-replyDeny; got {
 		t.Error("expected Esc to deny tool execution")
 	}
 
 	// /tools opens overlay, Esc closes it
 	m.textarea.SetValue("/tools")
-	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if m.mode != chatModeTools {
 		t.Fatalf("expected chatModeTools after /tools, got %v", m.mode)
 	}
-	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	if m.mode != chatModeNormal {
 		t.Fatalf("expected chatModeNormal after Esc from tools, got %v", m.mode)
 	}
 
 	// /clear resets history while keeping system prompt
 	m.textarea.SetValue("/clear")
-	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if len(m.history) != 1 || m.history[0].Role != "system" {
 		t.Fatalf("expected only system prompt in history after /clear, got %+v", m.history)
+	}
+}
+
+func TestChatSelectionAndCopy(t *testing.T) {
+	content := "\x1b[1mHello World\x1b[0m\nSecond line here\nThird line"
+
+	// Single-line forward selection
+	sel := chatSelection{anchorRow: 0, anchorCol: 6, curRow: 0, curCol: 11, hasRange: true}
+	if got := extractSelectedText(content, sel); got != "World" {
+		t.Errorf("single-line extract = %q, want %q", got, "World")
+	}
+
+	// Single-line reverse selection (right to left)
+	rev := chatSelection{anchorRow: 0, anchorCol: 11, curRow: 0, curCol: 6, hasRange: true}
+	if got := extractSelectedText(content, rev); got != "World" {
+		t.Errorf("reverse extract = %q, want %q", got, "World")
+	}
+
+	// Multi-line selection
+	multi := chatSelection{anchorRow: 0, anchorCol: 6, curRow: 2, curCol: 5, hasRange: true}
+	wantMulti := "World\nSecond line here\nThird"
+	if got := extractSelectedText(content, multi); got != wantMulti {
+		t.Errorf("multi-line extract = %q, want %q", got, wantMulti)
+	}
+
+	// Highlight preserves plain text content
+	hl := applySelectionHighlight(content, sel)
+	if ansi.Strip(hl) != ansi.Strip(content) {
+		t.Errorf("highlighted plain text mismatch: got %q, want %q", ansi.Strip(hl), ansi.Strip(content))
+	}
+
+	// Double-click word bounds
+	l, r, ok := wordBoundsAtCol("echo hello_world!", 8)
+	if !ok || l != 5 || r != 16 {
+		t.Errorf("wordBoundsAtCol = (%d, %d, %v), want (5, 16, true)", l, r, ok)
+	}
+
+	// Interactive lifecycle: drag + release keeps selection, typing clears it, ctrl+c copies without quitting
+	clients := map[string]*mcpConnection{}
+	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", "", &clients, nil, "dark")
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.entries = []chatEntry{{kind: entrySystem, raw: "Alpha Beta Gamma", rendered: "Alpha Beta Gamma"}}
+	m.refreshViewport(false)
+
+	m.Update(tea.MouseClickMsg{X: 6, Y: 0, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: 10, Y: 0, Button: tea.MouseLeft})
+	m.Update(tea.MouseReleaseMsg{X: 10, Y: 0, Button: tea.MouseLeft})
+
+	if !m.sel.hasRange || m.sel.dragging {
+		t.Fatalf("expected selection to stay active after release: %+v", m.sel)
+	}
+	if got := extractSelectedText(m.plainContent, m.sel); got != "Beta" {
+		t.Fatalf("selected text = %q, want %q", got, "Beta")
+	}
+
+	// Cmd+C (super+c) even with Text="c" must copy without quitting
+	_, cmdSuper := m.Update(tea.KeyPressMsg{Code: 'c', Text: "c", Mod: tea.ModSuper})
+	if cmdSuper == nil {
+		t.Fatal("expected copy command on Cmd+C (super+c) with active selection")
+	}
+
+	// Ctrl+C while selection is active should copy (not quit)
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if cmd == nil {
+		t.Fatal("expected copy command on Ctrl+C with active selection")
+	}
+	if _, isQuit := cmd().(tea.QuitMsg); isQuit {
+		t.Fatal("Ctrl+C with active selection must not quit")
+	}
+
+	// Typing clears the selection
+	m.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	if m.sel.hasRange {
+		t.Fatal("expected typing to clear active selection")
 	}
 }
