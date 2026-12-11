@@ -67,6 +67,23 @@ func extractTarGz(archivePath string, destDir string) error {
 				return fmt.Errorf("Error writing file content: %w", err)
 			}
 			outFile.Close()
+		case tar.TypeSymlink:
+			// Schutz vor Symlink-Traversal außerhalb des Zielordners
+			linkTarget := header.Linkname
+			if filepath.IsAbs(linkTarget) {
+				return fmt.Errorf("Illegal absolute symlink target in tar archive: %s -> %s", header.Name, linkTarget)
+			}
+			resolvedTarget := filepath.Clean(filepath.Join(filepath.Dir(targetPath), linkTarget))
+			if resolvedTarget != cleanDest && !strings.HasPrefix(resolvedTarget, cleanDest+string(os.PathSeparator)) {
+				return fmt.Errorf("Illegal symlink target in tar archive: %s -> %s", header.Name, linkTarget)
+			}
+			if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+				return fmt.Errorf("Error creating parent directory: %w", err)
+			}
+			_ = os.Remove(targetPath)
+			if err := os.Symlink(linkTarget, targetPath); err != nil {
+				return fmt.Errorf("Error creating symlink: %w", err)
+			}
 		}
 	}
 

@@ -62,6 +62,7 @@ type MCPServerConfig struct {
 // Config saves Settings in ~/.alpaka/config.json
 type Config struct {
 	LlamaCliPath      string                     `json:"llama_cli_path,omitempty"`
+	LlamaVersion      string                     `json:"llama_version,omitempty"`
 	EnabledTools      []string                   `json:"enabled_tools,omitempty"` // native tools are off by default (opt-in)
 	MCPServers        map[string]MCPServerConfig `json:"mcpServers,omitempty"`
 	MCPTimeout        int                        `json:"mcp_timeout,omitempty"`          // seconds, default 30
@@ -161,12 +162,12 @@ func getLlamaCliPath() (string, error) {
 		return path, nil
 	}
 
-	// Fallback: ~/.alpaka/bin/llama-cli
+	// Fallback: ~/.alpaka/bin/llama-cli(.exe)
 	alpakaDir, err := getAlpakaDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(alpakaDir, "bin", "llama-cli"), nil
+	return filepath.Join(alpakaDir, "bin", llamaBinaryName("llama-cli")), nil
 }
 
 // Prüfung, ob llama.cpp existiert
@@ -186,61 +187,19 @@ func ensureLlamaInstalled() (string, error) {
 			return "", fmt.Errorf("Download cancelled. Alpaka needs llama.cpp to function; please install it manually.")
 		}
 
-		fmt.Println("➡️  Downloading llama.cpp...")
+		fmt.Println("Downloading llama.cpp...")
 
 		if err := initAlpakaDir(); err != nil {
 			return "", fmt.Errorf("Could not create Alpaka directories: %w", err)
 		}
 
-		tag, err := getLatestLlamaTag()
+		tag, err := fetchLatestLlamaTag()
 		if err != nil {
 			return "", fmt.Errorf("Could not determine latest llama.cpp tag: %w", err)
 		}
 
-		downloadURL, err := getLlamaDownloadURL(tag)
-		if err != nil {
-			return "", fmt.Errorf("Could not determine download URL: %w", err)
-		}
-
-		// 1. Temporären Pfad für das Archiv definieren
-		archivePath := llamaPath + ".archive"
-
-		// 2. Das Archiv herunterladen
-		err = downloadFile(downloadURL, archivePath)
-		if err != nil {
-			return "", fmt.Errorf("Download failed: %w", err)
-		}
-
-		// 3. Archiv in den bin-Ordner entpacken
-		destDir := filepath.Dir(llamaPath)
-		if runtime.GOOS == "windows" {
-			err = extractZip(archivePath, destDir)
-		} else {
-			err = extractTarGz(archivePath, destDir)
-		}
-		if err != nil {
-			return "", fmt.Errorf("Could not extract archive: %w", err)
-		}
-
-		// 4. llama-cli finden und in den richtigen Ordner verschieben
-		binaryName := filepath.Base(llamaPath)
-		err = filepath.Walk(destDir, func(path string, info os.FileInfo, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
-			// Wenn Datei in Unterordner
-			if !info.IsDir() && info.Name() == binaryName && path != llamaPath {
-				// Nach ~/.alpaka/bin/llama-cli verschieben
-				os.Rename(path, llamaPath)
-			}
-			return nil
-		})
-		if err != nil {
-			return "", fmt.Errorf("Could not locate binary after extraction: %w", err)
-		}
-
-		if err := os.Chmod(llamaPath, 0755); err != nil {
-			return "", fmt.Errorf("Could not make file executable: %w", err)
+		if err := installLlamaCpp(tag); err != nil {
+			return "", err
 		}
 	}
 
