@@ -86,7 +86,7 @@ func TestChatTUIMarkdownAndFlow(t *testing.T) {
 	}
 
 	clients := map[string]*mcpConnection{}
-	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", "You are helpful.", &clients, nil, "dark")
+	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", 8192, "You are helpful.", &clients, nil, "dark")
 
 	// Resize to initialize viewport + glamour renderer
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
@@ -201,7 +201,7 @@ func TestChatSelectionAndCopy(t *testing.T) {
 
 	// Interactive lifecycle: drag + release keeps selection, typing clears it, ctrl+c copies without quitting
 	clients := map[string]*mcpConnection{}
-	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", "", &clients, nil, "dark")
+	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", 8192, "", &clients, nil, "dark")
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m.entries = []chatEntry{{kind: entrySystem, raw: "Alpha Beta Gamma", rendered: "Alpha Beta Gamma"}}
 	m.refreshViewport(false)
@@ -236,5 +236,44 @@ func TestChatSelectionAndCopy(t *testing.T) {
 	m.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
 	if m.sel.hasRange {
 		t.Fatal("expected typing to clear active selection")
+	}
+}
+
+func TestRenderContextBar(t *testing.T) {
+	if got := renderContextBar(100, 0); got != "" {
+		t.Errorf("expected empty bar when limit=0, got %q", got)
+	}
+
+	empty := ansi.Strip(renderContextBar(0, 8192))
+	if empty != "░░░░░░░░░░ 0% (0/8.2k)" {
+		t.Errorf("0%% bar = %q, want %q", empty, "░░░░░░░░░░ 0% (0/8.2k)")
+	}
+
+	mid := ansi.Strip(renderContextBar(4096, 8192))
+	if mid != "█████░░░░░ 50% (4.1k/8.2k)" {
+		t.Errorf("50%% bar = %q, want %q", mid, "█████░░░░░ 50% (4.1k/8.2k)")
+	}
+
+	over := ansi.Strip(renderContextBar(9000, 8192))
+	if !strings.HasPrefix(over, "██████████ 110% (9.0k/8.2k)") {
+		t.Errorf("overflow bar = %q", over)
+	}
+
+	// Usage updates context bar in TUI and /clear resets it to 0
+	clients := map[string]*mcpConnection{}
+	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", 8192, "", &clients, nil, "dark")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	m.Update(streamUsageMsg{promptSpeed: 100, genSpeed: 40, usedTokens: 3400})
+	if m.usedTokens != 3400 {
+		t.Fatalf("usedTokens = %d, want 3400", m.usedTokens)
+	}
+	if !strings.Contains(ansi.Strip(m.View().Content), "████░░░░░░ 42% (3.4k/8.2k)") {
+		t.Errorf("expected context bar in status view, got:\n%s", ansi.Strip(m.View().Content))
+	}
+
+	m.textarea.SetValue("/clear")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.usedTokens != 0 {
+		t.Fatalf("expected usedTokens=0 after /clear, got %d", m.usedTokens)
 	}
 }

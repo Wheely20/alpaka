@@ -60,7 +60,7 @@ type streamCallbacks struct {
 	onTurnEnd      func(content string)
 	onToolStart    func(toolName string)
 	onToolDenied   func(toolName string)
-	onUsage        func(promptSpeed, genSpeed float64)
+	onUsage        func(promptSpeed, genSpeed float64, usedTokens int)
 	onConfirmTool  func(toolName, argumentsJSON string) bool
 	onWarning      func(msg string)
 }
@@ -79,8 +79,10 @@ func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL s
 		onToolDenied: func(_ string) {
 			fmt.Println("\033[31m[Execution denied by user]\033[0m")
 		},
-		onUsage: func(promptSpeed, genSpeed float64) {
-			fmt.Printf("\n\033[35m[ Prompt: %.1f t/s | Generation: %.1f t/s ]\033[0m\n", promptSpeed, genSpeed)
+		onUsage: func(promptSpeed, genSpeed float64, _ int) {
+			if promptSpeed > 0 || genSpeed > 0 {
+				fmt.Printf("\n\033[35m[ Prompt: %.1f t/s | Generation: %.1f t/s ]\033[0m\n", promptSpeed, genSpeed)
+			}
 		},
 		onConfirmTool: func(toolName, argumentsJSON string) bool {
 			return promptToolConfirmation(reader, toolName, argumentsJSON)
@@ -225,19 +227,22 @@ func sendToModelWithCallbacks(ctx context.Context, serverURL string, mcpClients 
 	}
 
 	// --- STATS ---
-	if finalUsage != nil && !firstTokenTime.IsZero() {
-		promptSecs := firstTokenTime.Sub(startTime).Seconds()
-		genSecs := time.Since(firstTokenTime).Seconds()
-
+	if finalUsage != nil {
 		var promptSpeed, genSpeed float64
-		if promptSecs > 0 {
-			promptSpeed = float64(finalUsage.PromptTokens) / promptSecs
+		if !firstTokenTime.IsZero() {
+			promptSecs := firstTokenTime.Sub(startTime).Seconds()
+			genSecs := time.Since(firstTokenTime).Seconds()
+
+			if promptSecs > 0 {
+				promptSpeed = float64(finalUsage.PromptTokens) / promptSecs
+			}
+			if genSecs > 0 {
+				genSpeed = float64(finalUsage.CompletionTokens) / genSecs
+			}
 		}
-		if genSecs > 0 {
-			genSpeed = float64(finalUsage.CompletionTokens) / genSecs
-		}
+		usedTokens := finalUsage.PromptTokens + finalUsage.CompletionTokens
 		if cb.onUsage != nil {
-			cb.onUsage(promptSpeed, genSpeed)
+			cb.onUsage(promptSpeed, genSpeed, usedTokens)
 		}
 	}
 

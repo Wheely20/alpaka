@@ -262,7 +262,7 @@ func runModel(modelName string, ctxSize int, systemPrompt string) error {
 
 	// 5. Chat starten (TUI wenn interaktives Terminal, sonst Fallback)
 	if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
-		return startChatTUI(ctx, "http://127.0.0.1:8081", modelName, &mcpClients, systemPrompt, tools)
+		return startChatTUI(ctx, "http://127.0.0.1:8081", modelName, ctxSize, &mcpClients, systemPrompt, tools)
 	}
 
 	// Fallback für nicht-interaktive Terminals (Pipes etc.)

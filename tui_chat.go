@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -207,7 +208,10 @@ type streamTokenMsg struct{ token string }
 type streamTurnEndMsg struct{ content string }
 type streamToolStartMsg struct{ toolName string }
 type streamToolDeniedMsg struct{ toolName string }
-type streamUsageMsg struct{ promptSpeed, genSpeed float64 }
+type streamUsageMsg struct {
+	promptSpeed, genSpeed float64
+	usedTokens            int
+}
 type streamWarningMsg struct{ text string }
 type streamDoneMsg struct {
 	history []ChatMessage
@@ -230,6 +234,8 @@ type chatTUIModel struct {
 	ctx        context.Context
 	serverURL  string
 	modelName  string
+	ctxSize    int
+	usedTokens int
 	sysPrompt  string
 	mcpClients *map[string]*mcpConnection
 	availTools []interface{}
@@ -269,12 +275,15 @@ var (
 	chatErrStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
 	chatStatusStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
 	chatStatsStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("177"))
+	chatCtxOkStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
+	chatCtxWarnStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	chatCtxCritStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
 	chatSelStyle    = lipgloss.NewStyle().Background(lipgloss.Color("#2563eb")).Foreground(lipgloss.Color("#ffffff"))
 	chatInputBorder = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("63")).Padding(0, 1)
 	chatConfBox     = lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(lipgloss.Color("196")).Padding(1, 2)
 )
 
-func newChatTUIModel(ctx context.Context, serverURL, modelName, sysPrompt string, mcpClients *map[string]*mcpConnection, availableTools []interface{}, glamourStyle string) *chatTUIModel {
+func newChatTUIModel(ctx context.Context, serverURL, modelName string, ctxSize int, sysPrompt string, mcpClients *map[string]*mcpConnection, availableTools []interface{}, glamourStyle string) *chatTUIModel {
 	ta := textarea.New()
 	ta.Placeholder = "Type a message... (Enter to send, Alt+Enter for newline, /tools, /clear, /exit)"
 	ta.Focus()
@@ -309,6 +318,7 @@ func newChatTUIModel(ctx context.Context, serverURL, modelName, sysPrompt string
 		ctx:          ctx,
 		serverURL:    serverURL,
 		modelName:    modelName,
+		ctxSize:      ctxSize,
 		sysPrompt:    sysPrompt,
 		mcpClients:   mcpClients,
 		availTools:   availableTools,
@@ -531,9 +541,9 @@ func (m *chatTUIModel) startStreamingTurn() {
 					prog.Send(streamToolDeniedMsg{toolName: toolName})
 				}
 			},
-			onUsage: func(promptSpeed, genSpeed float64) {
+			onUsage: func(promptSpeed, genSpeed float64, usedTokens int) {
 				if prog != nil {
-					prog.Send(streamUsageMsg{promptSpeed: promptSpeed, genSpeed: genSpeed})
+					prog.Send(streamUsageMsg{promptSpeed: promptSpeed, genSpeed: genSpeed, usedTokens: usedTokens})
 				}
 			},
 			onWarning: func(msg string) {
@@ -655,7 +665,12 @@ func (m *chatTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case streamUsageMsg:
-		m.lastUsage = fmt.Sprintf("[ Prompt: %.1f t/s | Generation: %.1f t/s ]", msg.promptSpeed, msg.genSpeed)
+		if msg.usedTokens > 0 {
+			m.usedTokens = msg.usedTokens
+		}
+		if msg.promptSpeed > 0 || msg.genSpeed > 0 {
+			m.lastUsage = fmt.Sprintf("[ Prompt: %.1f t/s | Generation: %.1f t/s ]", msg.promptSpeed, msg.genSpeed)
+		}
 		return m, nil
 
 	case streamWarningMsg:
@@ -963,6 +978,8 @@ func (m *chatTUIModel) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if m.sysPrompt != "" {
 				m.history = append(m.history, ChatMessage{Role: "system", Content: m.sysPrompt})
 			}
+			m.usedTokens = 0
+			m.lastUsage = ""
 			m.entries = nil
 			m.addWelcomeEntry()
 			m.appendEntry(entryTool, "[Chat history cleared]")
@@ -1019,12 +1036,16 @@ func (m *chatTUIModel) View() tea.View {
 		case m.streaming:
 			status = m.spinner.View() + " Generating... (Esc to cancel)"
 		default:
-			left := chatStatusStyle.Render(fmt.Sprintf("Model: %s • Tools: %d", m.modelName, len(m.availTools)))
-			if m.lastUsage != "" {
-				status = left + "  " + chatStatsStyle.Render(m.lastUsage)
-			} else {
-				status = left
+			parts := []string{
+				chatStatusStyle.Render(fmt.Sprintf("Model: %s • Tools: %d", m.modelName, len(m.availTools))),
 			}
+			if bar := renderContextBar(m.usedTokens, m.ctxSize); bar != "" {
+				parts = append(parts, bar)
+			}
+			if m.lastUsage != "" {
+				parts = append(parts, chatStatsStyle.Render(m.lastUsage))
+			}
+			status = strings.Join(parts, "  ")
 		}
 
 		inputBox := chatInputBorder.Width(m.width - 2).Render(m.textarea.View())
@@ -1037,14 +1058,53 @@ func (m *chatTUIModel) View() tea.View {
 	return v
 }
 
-func startChatTUI(ctx context.Context, serverURL, modelName string, mcpClients *map[string]*mcpConnection, sysPrompt string, availableTools []interface{}) error {
+func formatTokenCount(n int) string {
+	if n >= 1000 {
+		return fmt.Sprintf("%.1fk", float64(n)/1000.0)
+	}
+	return fmt.Sprintf("%d", n)
+}
+
+func renderContextBar(used, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if used < 0 {
+		used = 0
+	}
+	ratio := float64(used) / float64(limit)
+	pct := int(math.Round(ratio * 100))
+
+	barRatio := ratio
+	if barRatio > 1 {
+		barRatio = 1
+	}
+	const barWidth = 10
+	filled := int(math.Round(barRatio * barWidth))
+	if used > 0 && filled == 0 {
+		filled = 1
+	}
+	bar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
+
+	style := chatCtxOkStyle
+	switch {
+	case pct >= 90:
+		style = chatCtxCritStyle
+	case pct >= 70:
+		style = chatCtxWarnStyle
+	}
+
+	return style.Render(bar) + " " + chatStatusStyle.Render(fmt.Sprintf("%d%% (%s/%s)", pct, formatTokenCount(used), formatTokenCount(limit)))
+}
+
+func startChatTUI(ctx context.Context, serverURL, modelName string, ctxSize int, mcpClients *map[string]*mcpConnection, sysPrompt string, availableTools []interface{}) error {
 	// Detect dark/light theme before Bubbletea takes over stdin/stdout.
 	style := "dark"
 	if !lipgloss.HasDarkBackground(os.Stdin, os.Stdout) {
 		style = "light"
 	}
 
-	m := newChatTUIModel(ctx, serverURL, modelName, sysPrompt, mcpClients, availableTools, style)
+	m := newChatTUIModel(ctx, serverURL, modelName, ctxSize, sysPrompt, mcpClients, availableTools, style)
 	p := tea.NewProgram(m)
 	m.program = p
 
