@@ -86,7 +86,7 @@ func TestChatTUIMarkdownAndFlow(t *testing.T) {
 	}
 
 	clients := map[string]*mcpConnection{}
-	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", 8192, "You are helpful.", &clients, nil, "dark")
+	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", 8192, GGUFMetadata{}, "", "You are helpful.", &clients, nil, "dark")
 
 	// Resize to initialize viewport + glamour renderer
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
@@ -201,7 +201,7 @@ func TestChatSelectionAndCopy(t *testing.T) {
 
 	// Interactive lifecycle: drag + release keeps selection, typing clears it, ctrl+c copies without quitting
 	clients := map[string]*mcpConnection{}
-	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", 8192, "", &clients, nil, "dark")
+	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", 8192, GGUFMetadata{}, "", "", &clients, nil, "dark")
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m.entries = []chatEntry{{kind: entrySystem, raw: "Alpha Beta Gamma", rendered: "Alpha Beta Gamma"}}
 	m.refreshViewport(false)
@@ -261,7 +261,7 @@ func TestRenderContextBar(t *testing.T) {
 
 	// Usage updates context bar in TUI and /clear resets it to 0
 	clients := map[string]*mcpConnection{}
-	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", 8192, "", &clients, nil, "dark")
+	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", 8192, GGUFMetadata{}, "", "", &clients, nil, "dark")
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
 	m.Update(streamUsageMsg{promptSpeed: 100, genSpeed: 40, usedTokens: 3400})
 	if m.usedTokens != 3400 {
@@ -304,7 +304,7 @@ func TestRegenerateLastTurn(t *testing.T) {
 
 	// 3. TUI /regen with nothing to regenerate prints notice
 	clients := map[string]*mcpConnection{}
-	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", 8192, "sys", &clients, nil, "dark")
+	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", 8192, GGUFMetadata{}, "", "sys", &clients, nil, "dark")
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m.textarea.SetValue("/regen")
 	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -332,5 +332,133 @@ func TestRegenerateLastTurn(t *testing.T) {
 	}
 	if last := m.entries[len(m.entries)-1]; last.kind != entryUser || last.raw != "hello" {
 		t.Fatalf("expected last visible entry to be user 'hello', got %+v", last)
+	}
+}
+
+func TestThinkingDisplayAndToggle(t *testing.T) {
+	clients := map[string]*mcpConnection{}
+
+	// 1. Non-thinking model must not advertise Ctrl+T thinking in welcome banner
+	mPlain := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "llama3", 8192, GGUFMetadata{SupportsThinking: false}, "", "", &clients, nil, "dark")
+	if strings.Contains(ansi.Strip(mPlain.entries[0].rendered), "Ctrl+T thinking") {
+		t.Errorf("non-thinking model should not advertise Ctrl+T thinking: %s", ansi.Strip(mPlain.entries[0].rendered))
+	}
+
+	// 2. Thinking-capable model advertises Ctrl+T thinking and collapses thoughts by default
+	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "qwen3.5-4b", 8192, GGUFMetadata{SupportsThinking: true}, "", "", &clients, nil, "dark")
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	if !strings.Contains(ansi.Strip(m.entries[0].rendered), "Ctrl+T thinking") {
+		t.Errorf("thinking model should advertise Ctrl+T thinking: %s", ansi.Strip(m.entries[0].rendered))
+	}
+
+	m.streaming = true
+	m.Update(streamThinkingMsg{token: "Let me reason carefully."})
+	if !m.thinkingNow {
+		t.Fatal("expected thinkingNow=true while streaming thinking tokens")
+	}
+	if !strings.Contains(ansi.Strip(m.View().Content), "Thinking...") {
+		t.Errorf("expected Thinking... spinner while thinking, got:\n%s", ansi.Strip(m.View().Content))
+	}
+
+	// First answer token finalizes thinking as collapsed `> Thought for ...`
+	m.Update(streamTokenMsg{token: "The answer is 42."})
+	m.Update(streamTurnEndMsg{content: "The answer is 42."})
+	m.Update(streamDoneMsg{history: []ChatMessage{{Role: "assistant", Content: "The answer is 42."}}})
+
+	collapsed := ansi.Strip(m.plainContent)
+	if !strings.Contains(collapsed, "> Thought for ") {
+		t.Errorf("expected collapsed '> Thought for ...', got:\n%s", collapsed)
+	}
+	if strings.Contains(collapsed, "Let me reason carefully.") {
+		t.Errorf("expected thinking body to be hidden while collapsed:\n%s", collapsed)
+	}
+
+	// Ctrl+T expands thinking body with `v Thought for ...`
+	m.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModCtrl})
+	expanded := ansi.Strip(m.plainContent)
+	if !strings.Contains(expanded, "v Thought for ") || !strings.Contains(expanded, "Let me reason carefully.") {
+		t.Errorf("expected expanded thinking body after Ctrl+T, got:\n%s", expanded)
+	}
+
+	// Ctrl+T again collapses it back
+	m.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModCtrl})
+	if strings.Contains(ansi.Strip(m.plainContent), "Let me reason carefully.") {
+		t.Errorf("expected thinking body to collapse again on second Ctrl+T")
+	}
+}
+
+func TestModelPanelSliderAndControls(t *testing.T) {
+	clients := map[string]*mcpConnection{}
+
+	// 1. Toggle model (off / on)
+	toggleMeta := GGUFMetadata{
+		Name:             "Qwen3.5-4B",
+		Architecture:     "qwen3",
+		SizeLabel:        "4B",
+		ContextLength:    32768,
+		ThinkingMode:     ThinkingModeToggle,
+		ThinkingOptions:  []string{"off", "on"},
+		SupportsThinking: true,
+	}
+	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "qwen3.5-4b", 8192, toggleMeta, "", "", &clients, nil, "dark")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	m.textarea.SetValue("/model")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.mode != chatModeModel {
+		t.Fatalf("expected chatModeModel after /model, got %v", m.mode)
+	}
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "Qwen3.5-4B") || !strings.Contains(view, "32768 tokens") || !strings.Contains(view, "● on") {
+		t.Errorf("unexpected /model panel view:\n%s", view)
+	}
+
+	// Left slides to "off", Esc cancels without applying
+	m.Update(tea.KeyPressMsg{Code: tea.KeyLeft})
+	if m.modelPanelIdx != 0 {
+		t.Fatalf("expected modelPanelIdx=0 after Left, got %d", m.modelPanelIdx)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.mode != chatModeNormal || m.thinkingSetting.Value != "" {
+		t.Fatalf("expected Esc to close panel without applying, mode=%v value=%q", m.mode, m.thinkingSetting.Value)
+	}
+
+	// Open again, slide left to "off", press Enter to apply
+	m.textarea.SetValue("/model")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyLeft})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.mode != chatModeNormal || m.thinkingSetting.Value != "off" {
+		t.Fatalf("expected Enter to apply 'off', mode=%v value=%q", m.mode, m.thinkingSetting.Value)
+	}
+
+	// 2. Levels model (low / medium / high)
+	levelsMeta := GGUFMetadata{
+		Name:             "gpt-oss-20b",
+		ContextLength:    65536,
+		ThinkingMode:     ThinkingModeLevels,
+		ThinkingOptions:  []string{"low", "medium", "high"},
+		SupportsThinking: true,
+	}
+	mLvl := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "gpt-oss", 8192, levelsMeta, "", "", &clients, nil, "dark")
+	mLvl.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	mLvl.textarea.SetValue("/model")
+	mLvl.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if mLvl.modelPanelIdx != 1 { // default "medium"
+		t.Fatalf("expected default levels index 1 (medium), got %d", mLvl.modelPanelIdx)
+	}
+	mLvl.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+	mLvl.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if mLvl.thinkingSetting.Value != "high" {
+		t.Fatalf("expected 'high' after Right+Enter, got %q", mLvl.thinkingSetting.Value)
+	}
+
+	// 3. Non-thinking model reports unsupported
+	mNone := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "llama3", 8192, GGUFMetadata{Name: "Llama-3", ThinkingMode: ThinkingModeNone}, "", "", &clients, nil, "dark")
+	mNone.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	mNone.textarea.SetValue("/model")
+	mNone.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !strings.Contains(ansi.Strip(mNone.View().Content), "not supported by this model") {
+		t.Errorf("expected unsupported message in /model panel, got:\n%s", ansi.Strip(mNone.View().Content))
 	}
 }

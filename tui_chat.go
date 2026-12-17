@@ -26,6 +26,7 @@ const (
 	chatModeNormal chatMode = iota
 	chatModeConfirm
 	chatModeTools
+	chatModeModel
 )
 
 type entryKind int
@@ -33,6 +34,7 @@ type entryKind int
 const (
 	entrySystem entryKind = iota
 	entryUser
+	entryThinking
 	entryAssistant
 	entryTool
 	entryError
@@ -42,6 +44,7 @@ type chatEntry struct {
 	kind     entryKind
 	raw      string
 	rendered string
+	duration time.Duration
 }
 
 // chatSelection tracks an in-app mouse text selection in content coordinates
@@ -205,6 +208,7 @@ func wordBoundsAtCol(line string, col int) (left, right int, ok bool) {
 
 // Bubbletea messages from the background streaming goroutine
 type streamTokenMsg struct{ token string }
+type streamThinkingMsg struct{ token string }
 type streamTurnEndMsg struct{ content string }
 type streamToolStartMsg struct{ toolName string }
 type streamToolDeniedMsg struct{ toolName string }
@@ -231,12 +235,17 @@ type toolsReloadedMsg struct {
 }
 
 type chatTUIModel struct {
-	ctx        context.Context
-	serverURL  string
-	modelName  string
-	ctxSize    int
-	usedTokens int
-	sysPrompt  string
+	ctx              context.Context
+	serverURL        string
+	modelName        string
+	modelMeta        GGUFMetadata
+	ctxSize          int
+	usedTokens       int
+	supportsThinking bool
+	showThinking     bool
+	thinkingSetting  ThinkingSetting
+	modelPanelIdx    int
+	sysPrompt        string
 	mcpClients *map[string]*mcpConnection
 	availTools []interface{}
 	history    []ChatMessage
@@ -256,6 +265,9 @@ type chatTUIModel struct {
 	sel          chatSelection
 	streaming    bool
 	cancelTurn   context.CancelFunc
+	thinkBuf     string
+	thinkStart   time.Time
+	thinkingNow  bool
 	streamBuf    string
 	streamRender string
 	lastRenderAt time.Time
@@ -273,17 +285,24 @@ var (
 	chatUserText     = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
 	chatToolStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 	chatErrStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
-	chatStatusStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	chatStatsStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("177"))
+	chatStatusStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	chatThinkHeaderStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("244")).Italic(true)
+	chatThinkBodyStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("242"))
+	chatStatsStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("177"))
 	chatCtxOkStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
 	chatCtxWarnStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 	chatCtxCritStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
-	chatSelStyle     = lipgloss.NewStyle().Background(lipgloss.Color("#2563eb")).Foreground(lipgloss.Color("#ffffff"))
-	chatInputBorder  = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("63")).Padding(0, 1)
-	chatConfBox      = lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(lipgloss.Color("196")).Padding(1, 2)
+	chatSelStyle         = lipgloss.NewStyle().Background(lipgloss.Color("#2563eb")).Foreground(lipgloss.Color("#ffffff"))
+	chatInputBorder      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("63")).Padding(0, 1)
+	chatModelBorder      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("39")).Padding(0, 2)
+	chatSliderGreen      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("42"))
+	chatSliderOrange     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
+	chatSliderRed        = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
+	chatSliderTrack      = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+	chatConfBox          = lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(lipgloss.Color("196")).Padding(1, 2)
 )
 
-func newChatTUIModel(ctx context.Context, serverURL, modelName string, ctxSize int, sysPrompt string, mcpClients *map[string]*mcpConnection, availableTools []interface{}, glamourStyle string) *chatTUIModel {
+func newChatTUIModel(ctx context.Context, serverURL, modelName string, ctxSize int, meta GGUFMetadata, initialThink string, sysPrompt string, mcpClients *map[string]*mcpConnection, availableTools []interface{}, glamourStyle string) *chatTUIModel {
 	ta := textarea.New()
 	ta.Placeholder = "Type a message... (Enter to send, Alt+Enter for newline, /tools, /clear, /exit)"
 	ta.Focus()
@@ -315,10 +334,16 @@ func newChatTUIModel(ctx context.Context, serverURL, modelName string, ctxSize i
 	}
 
 	m := &chatTUIModel{
-		ctx:          ctx,
-		serverURL:    serverURL,
-		modelName:    modelName,
-		ctxSize:      ctxSize,
+		ctx:              ctx,
+		serverURL:        serverURL,
+		modelName:        modelName,
+		modelMeta:        meta,
+		ctxSize:          ctxSize,
+		supportsThinking: meta.SupportsThinking,
+		thinkingSetting: ThinkingSetting{
+			Mode:  meta.ThinkingMode,
+			Value: initialThink,
+		},
 		sysPrompt:    sysPrompt,
 		mcpClients:   mcpClients,
 		availTools:   availableTools,
@@ -328,6 +353,7 @@ func newChatTUIModel(ctx context.Context, serverURL, modelName string, ctxSize i
 		spinner:      sp,
 		mode:         chatModeNormal,
 	}
+	m.modelPanelIdx = m.currentThinkingIndex()
 
 	m.addWelcomeEntry()
 	return m
@@ -345,7 +371,11 @@ func (m *chatTUIModel) addWelcomeEntry() {
 	var info strings.Builder
 	info.WriteString(chatHeaderStyle.Render(ascii))
 	info.WriteString("\n")
-	info.WriteString(chatStatusStyle.Render(fmt.Sprintf("model: %s  •  tools: %d active  •  /tools  /regen  /clear  /exit", m.modelName, len(m.availTools))))
+	metaLine := fmt.Sprintf("model: %s  •  tools: %d active  •  /model  /tools  /regen  /clear  /exit", m.modelName, len(m.availTools))
+	if m.supportsThinking {
+		metaLine += "  •  Ctrl+T thinking"
+	}
+	info.WriteString(chatStatusStyle.Render(metaLine))
 
 	m.entries = append(m.entries, chatEntry{
 		kind:     entrySystem,
@@ -402,6 +432,14 @@ func (m *chatTUIModel) renderEntry(e chatEntry) string {
 	case entryUser:
 		wrapped := lipgloss.NewStyle().Width(wrapWidth).Render("> " + e.raw)
 		return chatUserPrompt.Render("> ") + chatUserText.Render(strings.TrimPrefix(wrapped, "> "))
+	case entryThinking:
+		dur := formatThoughtDuration(e.duration)
+		if !m.showThinking {
+			return chatThinkHeaderStyle.Render(fmt.Sprintf("> Thought for %s", dur))
+		}
+		header := chatThinkHeaderStyle.Render(fmt.Sprintf("v Thought for %s", dur))
+		body := chatThinkBodyStyle.Width(wrapWidth).Render(strings.TrimSpace(e.raw))
+		return header + "\n" + body
 	case entryAssistant:
 		return m.renderMarkdown(e.raw)
 	case entryTool:
@@ -439,11 +477,20 @@ func (m *chatTUIModel) refreshViewport(autoScroll bool) {
 	}
 	atBottom := m.viewport.AtBottom()
 
-	parts := make([]string, 0, len(m.entries)+1)
+	parts := make([]string, 0, len(m.entries)+2)
 	for _, e := range m.entries {
 		if e.rendered != "" {
 			parts = append(parts, e.rendered)
 		}
+	}
+	if m.thinkBuf != "" && m.showThinking {
+		wrapWidth := m.viewport.Width() - 2
+		if wrapWidth < 20 {
+			wrapWidth = 20
+		}
+		header := chatThinkHeaderStyle.Render("v Thinking...")
+		body := chatThinkBodyStyle.Width(wrapWidth).Render(strings.TrimSpace(m.thinkBuf))
+		parts = append(parts, header+"\n"+body)
 	}
 	if m.streamBuf != "" {
 		rendered := m.streamRender
@@ -473,7 +520,11 @@ func (m *chatTUIModel) resizeLayout() {
 	}
 	inputBoxHeight := 5 // 3 lines textarea + 2 border lines
 	statusHeight := 1
-	vpHeight := m.height - inputBoxHeight - statusHeight - 1
+	panelHeight := 0
+	if m.mode == chatModeModel {
+		panelHeight = lipgloss.Height(m.renderModelPanel()) + 1
+	}
+	vpHeight := m.height - inputBoxHeight - statusHeight - 1 - panelHeight
 	if vpHeight < 3 {
 		vpHeight = 3
 	}
@@ -507,6 +558,9 @@ func (m *chatTUIModel) startStreamingTurn() {
 	turnCtx, cancel := context.WithCancel(m.ctx)
 	m.cancelTurn = cancel
 	m.streaming = true
+	m.thinkBuf = ""
+	m.thinkStart = time.Time{}
+	m.thinkingNow = false
 	m.streamBuf = ""
 	m.streamRender = ""
 	m.activeTool = ""
@@ -521,9 +575,15 @@ func (m *chatTUIModel) startStreamingTurn() {
 	go func() {
 		defer cancel()
 		newHistory, err := sendToModelWithCallbacks(turnCtx, serverURL, clients, historyCopy, availTools, streamCallbacks{
+			thinking: m.thinkingSetting,
 			onToken: func(token string) {
 				if prog != nil {
 					prog.Send(streamTokenMsg{token: token})
+				}
+			},
+			onThinking: func(token string) {
+				if prog != nil {
+					prog.Send(streamThinkingMsg{token: token})
 				}
 			},
 			onTurnEnd: func(content string) {
@@ -600,6 +660,34 @@ func (m *chatTUIModel) appendEntry(kind entryKind, raw string) {
 	m.entries = append(m.entries, e)
 }
 
+func (m *chatTUIModel) finalizeThinking() {
+	if strings.TrimSpace(m.thinkBuf) != "" {
+		dur := time.Since(m.thinkStart)
+		e := chatEntry{
+			kind:     entryThinking,
+			raw:      m.thinkBuf,
+			duration: dur,
+		}
+		e.rendered = m.renderEntry(e)
+		m.entries = append(m.entries, e)
+	}
+	m.thinkBuf = ""
+	m.thinkStart = time.Time{}
+	m.thinkingNow = false
+}
+
+func (m *chatTUIModel) hasThinkingEntries() bool {
+	if m.thinkBuf != "" {
+		return true
+	}
+	for _, e := range m.entries {
+		if e.kind == entryThinking {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *chatTUIModel) prepareRegenerate() bool {
 	trimmed, ok := truncateHistoryToLastUser(m.history)
 	if !ok {
@@ -650,8 +738,24 @@ func (m *chatTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(cmds...)
 
+	case streamThinkingMsg:
+		m.activeTool = ""
+		m.supportsThinking = true
+		if !m.thinkingNow {
+			m.thinkingNow = true
+			m.thinkStart = time.Now()
+		}
+		m.thinkBuf += msg.token
+		if m.showThinking {
+			m.refreshViewport(true)
+		}
+		return m, nil
+
 	case streamTokenMsg:
 		m.activeTool = ""
+		if m.thinkingNow || m.thinkBuf != "" {
+			m.finalizeThinking()
+		}
 		m.streamBuf += msg.token
 		if strings.Contains(msg.token, "\n") || time.Since(m.lastRenderAt) >= 60*time.Millisecond {
 			m.streamRender = m.renderMarkdown(m.streamBuf)
@@ -661,6 +765,9 @@ func (m *chatTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case streamTurnEndMsg:
+		if m.thinkingNow || m.thinkBuf != "" {
+			m.finalizeThinking()
+		}
 		if strings.TrimSpace(m.streamBuf) != "" {
 			m.appendEntry(entryAssistant, m.streamBuf)
 		}
@@ -670,6 +777,9 @@ func (m *chatTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case streamToolStartMsg:
+		if m.thinkingNow || m.thinkBuf != "" {
+			m.finalizeThinking()
+		}
 		m.activeTool = msg.toolName
 		m.appendEntry(entryTool, fmt.Sprintf("[Using Tool: %s...]", msg.toolName))
 		m.refreshViewport(true)
@@ -706,6 +816,9 @@ func (m *chatTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.streaming = false
 		m.activeTool = ""
 		m.cancelTurn = nil
+		if m.thinkingNow || m.thinkBuf != "" {
+			m.finalizeThinking()
+		}
 		if m.streamBuf != "" {
 			m.appendEntry(entryAssistant, m.streamBuf)
 			m.streamBuf = ""
@@ -769,6 +882,8 @@ func (m *chatTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleConfirmKey(msg)
 		case chatModeTools:
 			return m.handleToolsKey(msg)
+		case chatModeModel:
+			return m.handleModelKey(msg)
 		default:
 			return m.handleChatKey(msg)
 		}
@@ -937,6 +1052,139 @@ func (m *chatTUIModel) handleToolsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) 
 	return m, nil
 }
 
+func (m *chatTUIModel) currentThinkingIndex() int {
+	opts := m.modelMeta.ThinkingOptions
+	if len(opts) == 0 {
+		return 0
+	}
+	target := strings.ToLower(strings.TrimSpace(m.thinkingSetting.Value))
+	if target == "" {
+		target = defaultThinkingValue(m.modelMeta.ThinkingMode)
+	}
+	for i, opt := range opts {
+		if opt == target {
+			return i
+		}
+	}
+	return 0
+}
+
+func sliderStyleForOption(opt string) lipgloss.Style {
+	switch strings.ToLower(opt) {
+	case "off", "high":
+		return chatSliderRed
+	case "medium":
+		return chatSliderOrange
+	case "on", "low":
+		return chatSliderGreen
+	default:
+		return chatSliderGreen
+	}
+}
+
+func renderThinkingSlider(options []string, activeIdx int) string {
+	if len(options) == 0 {
+		return ""
+	}
+	if activeIdx < 0 {
+		activeIdx = 0
+	}
+	if activeIdx >= len(options) {
+		activeIdx = len(options) - 1
+	}
+
+	var parts []string
+	for i, opt := range options {
+		if i == activeIdx {
+			parts = append(parts, sliderStyleForOption(opt).Render("● "+opt))
+		} else {
+			parts = append(parts, chatStatusStyle.Render("○ "+opt))
+		}
+	}
+	sep := chatSliderTrack.Render(" ─── ")
+	return chatStatusStyle.Render("◄ ") + strings.Join(parts, sep) + chatStatusStyle.Render(" ►")
+}
+
+func (m *chatTUIModel) renderModelPanel() string {
+	displayName := m.modelMeta.Name
+	if displayName == "" {
+		displayName = m.modelName
+	}
+	var extras []string
+	if m.modelMeta.Architecture != "" {
+		extras = append(extras, m.modelMeta.Architecture)
+	}
+	if m.modelMeta.SizeLabel != "" {
+		extras = append(extras, m.modelMeta.SizeLabel)
+	}
+	if len(extras) > 0 {
+		displayName = fmt.Sprintf("%s (%s)", displayName, strings.Join(extras, ", "))
+	}
+
+	ctxLine := fmt.Sprintf("%d tokens (active)", m.ctxSize)
+	if m.modelMeta.ContextLength > 0 {
+		ctxLine = fmt.Sprintf("%d tokens (active: %d)", m.modelMeta.ContextLength, m.ctxSize)
+	}
+
+	var thinkLine string
+	var hintLine string
+	switch m.modelMeta.ThinkingMode {
+	case ThinkingModeToggle, ThinkingModeLevels:
+		thinkLine = renderThinkingSlider(m.modelMeta.ThinkingOptions, m.modelPanelIdx)
+		hintLine = "←/→ adjust • Enter apply • Esc close"
+	case ThinkingModeAlways:
+		thinkLine = chatStatusStyle.Render("always on (fixed by model)")
+		hintLine = "Enter / Esc close"
+	default:
+		thinkLine = chatStatusStyle.Render("not supported by this model")
+		hintLine = "Enter / Esc close"
+	}
+
+	var b strings.Builder
+	b.WriteString(tmSectionStyle.Render("Model Settings"))
+	b.WriteString("\n")
+	fmt.Fprintf(&b, "Model:       %s\n", displayName)
+	fmt.Fprintf(&b, "Max Context: %s\n", ctxLine)
+	fmt.Fprintf(&b, "Thinking:    %s\n", thinkLine)
+	b.WriteString(chatStatusStyle.Render(hintLine))
+
+	boxWidth := m.width - 2
+	if boxWidth < 20 {
+		boxWidth = 20
+	}
+	return chatModelBorder.Width(boxWidth).Render(b.String())
+}
+
+func (m *chatTUIModel) handleModelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	opts := m.modelMeta.ThinkingOptions
+	switch strings.ToLower(msg.Keystroke()) {
+	case "left", "h":
+		if len(opts) > 0 && m.modelPanelIdx > 0 {
+			m.modelPanelIdx--
+		}
+	case "right", "l":
+		if len(opts) > 0 && m.modelPanelIdx < len(opts)-1 {
+			m.modelPanelIdx++
+		}
+	case "enter":
+		if len(opts) > 0 && m.modelPanelIdx >= 0 && m.modelPanelIdx < len(opts) {
+			m.thinkingSetting = ThinkingSetting{
+				Mode:  m.modelMeta.ThinkingMode,
+				Value: opts[m.modelPanelIdx],
+			}
+		}
+		m.mode = chatModeNormal
+		m.textarea.Focus()
+		m.resizeLayout()
+	case "esc", "q", "ctrl+c":
+		m.modelPanelIdx = m.currentThinkingIndex()
+		m.mode = chatModeNormal
+		m.textarea.Focus()
+		m.resizeLayout()
+	}
+	return m, nil
+}
+
 func (m *chatTUIModel) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch strings.ToLower(msg.Keystroke()) {
 	case "super+c", "meta+c", "ctrl+shift+c":
@@ -963,6 +1211,14 @@ func (m *chatTUIModel) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.streaming && m.cancelTurn != nil {
 			m.cancelTurn()
 			return m, nil
+		}
+		return m, nil
+
+	case "ctrl+t":
+		if m.supportsThinking || m.hasThinkingEntries() {
+			m.showThinking = !m.showThinking
+			m.rerenderAllEntries()
+			m.refreshViewport(false)
 		}
 		return m, nil
 
@@ -1000,6 +1256,12 @@ func (m *chatTUIModel) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.entries = nil
 			m.addWelcomeEntry()
 			m.refreshViewport(true)
+			return m, nil
+		case "/model":
+			m.modelPanelIdx = m.currentThinkingIndex()
+			m.mode = chatModeModel
+			m.textarea.Blur()
+			m.resizeLayout()
 			return m, nil
 		case "/tools":
 			cfg, err := loadConfig()
@@ -1057,6 +1319,8 @@ func (m *chatTUIModel) View() tea.View {
 			status = m.spinner.View() + " Reloading MCP tools..."
 		case m.streaming && m.activeTool != "":
 			status = m.spinner.View() + fmt.Sprintf(" Running tool %s... (Esc to cancel)", m.activeTool)
+		case m.streaming && m.thinkingNow:
+			status = m.spinner.View() + " Thinking... (Esc to cancel)"
 		case m.streaming:
 			status = m.spinner.View() + " Generating... (Esc to cancel)"
 		default:
@@ -1073,7 +1337,11 @@ func (m *chatTUIModel) View() tea.View {
 		}
 
 		inputBox := chatInputBorder.Width(m.width - 2).Render(m.textarea.View())
-		content = fmt.Sprintf("%s\n\n%s\n%s", m.viewport.View(), status, inputBox)
+		if m.mode == chatModeModel {
+			content = fmt.Sprintf("%s\n\n%s\n%s\n%s", m.viewport.View(), status, inputBox, m.renderModelPanel())
+		} else {
+			content = fmt.Sprintf("%s\n\n%s\n%s", m.viewport.View(), status, inputBox)
+		}
 	}
 
 	v := tea.NewView(content)
@@ -1121,14 +1389,26 @@ func renderContextBar(used, limit int) string {
 	return style.Render(bar) + " " + chatStatusStyle.Render(fmt.Sprintf("%d%% (%s/%s)", pct, formatTokenCount(used), formatTokenCount(limit)))
 }
 
-func startChatTUI(ctx context.Context, serverURL, modelName string, ctxSize int, mcpClients *map[string]*mcpConnection, sysPrompt string, availableTools []interface{}) error {
+func formatThoughtDuration(d time.Duration) string {
+	if d < 100*time.Millisecond {
+		return "0.1s"
+	}
+	if d >= time.Minute {
+		mins := int(d / time.Minute)
+		secs := int((d % time.Minute) / time.Second)
+		return fmt.Sprintf("%dm%ds", mins, secs)
+	}
+	return fmt.Sprintf("%.1fs", d.Seconds())
+}
+
+func startChatTUI(ctx context.Context, serverURL, modelName string, ctxSize int, meta GGUFMetadata, initialThink string, mcpClients *map[string]*mcpConnection, sysPrompt string, availableTools []interface{}) error {
 	// Detect dark/light theme before Bubbletea takes over stdin/stdout.
 	style := "dark"
 	if !lipgloss.HasDarkBackground(os.Stdin, os.Stdout) {
 		style = "light"
 	}
 
-	m := newChatTUIModel(ctx, serverURL, modelName, ctxSize, sysPrompt, mcpClients, availableTools, style)
+	m := newChatTUIModel(ctx, serverURL, modelName, ctxSize, meta, initialThink, sysPrompt, mcpClients, availableTools, style)
 	p := tea.NewProgram(m)
 	m.program = p
 

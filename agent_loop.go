@@ -55,14 +55,116 @@ type Usage struct {
 	CompletionTokens int `json:"completion_tokens"`
 }
 
+// ThinkingSetting configures per-request reasoning behavior for llama-server.
+type ThinkingSetting struct {
+	Mode  ThinkingMode
+	Value string // "on"|"off" for toggle, "low"|"medium"|"high" for levels; "" = model default
+}
+
+func applyThinkingSetting(reqData map[string]interface{}, setting ThinkingSetting) {
+	val := strings.ToLower(strings.TrimSpace(setting.Value))
+	if val == "" || val == "auto" {
+		return
+	}
+	switch setting.Mode {
+	case ThinkingModeToggle:
+		switch val {
+		case "on", "true":
+			reqData["chat_template_kwargs"] = map[string]interface{}{"enable_thinking": true}
+		case "off", "false":
+			reqData["chat_template_kwargs"] = map[string]interface{}{"enable_thinking": false}
+		}
+	case ThinkingModeLevels:
+		reqData["reasoning_effort"] = val
+		reqData["chat_template_kwargs"] = map[string]interface{}{"reasoning_effort": val}
+	}
+}
+
 type streamCallbacks struct {
+	thinking      ThinkingSetting
 	onToken       func(token string)
+	onThinking    func(token string)
 	onTurnEnd     func(content string)
 	onToolStart   func(toolName string)
 	onToolDenied  func(toolName string)
 	onUsage       func(promptSpeed, genSpeed float64, usedTokens int)
 	onConfirmTool func(toolName, argumentsJSON string) bool
 	onWarning     func(msg string)
+}
+
+// thinkStreamParser incrementally separates inline <think>...</think> blocks
+// from regular answer content across arbitrary streaming chunk boundaries.
+type thinkStreamParser struct {
+	inThink bool
+	pending string
+}
+
+const (
+	thinkOpenTag  = "<think>"
+	thinkCloseTag = "</think>"
+)
+
+func (p *thinkStreamParser) Feed(chunk string) (thinking string, content string) {
+	if chunk == "" {
+		return "", ""
+	}
+	data := p.pending + chunk
+	p.pending = ""
+
+	var thinkOut, contentOut strings.Builder
+	for len(data) > 0 {
+		if !p.inThink {
+			idx := strings.Index(data, thinkOpenTag)
+			if idx >= 0 {
+				contentOut.WriteString(data[:idx])
+				data = data[idx+len(thinkOpenTag):]
+				p.inThink = true
+				continue
+			}
+			keep := partialSuffixMatch(data, thinkOpenTag)
+			contentOut.WriteString(data[:len(data)-keep])
+			p.pending = data[len(data)-keep:]
+			break
+		}
+
+		idx := strings.Index(data, thinkCloseTag)
+		if idx >= 0 {
+			thinkOut.WriteString(data[:idx])
+			data = data[idx+len(thinkCloseTag):]
+			p.inThink = false
+			continue
+		}
+		keep := partialSuffixMatch(data, thinkCloseTag)
+		thinkOut.WriteString(data[:len(data)-keep])
+		p.pending = data[len(data)-keep:]
+		break
+	}
+
+	return thinkOut.String(), contentOut.String()
+}
+
+func (p *thinkStreamParser) Flush() (thinking string, content string) {
+	rem := p.pending
+	p.pending = ""
+	if p.inThink {
+		return rem, ""
+	}
+	return "", rem
+}
+
+// partialSuffixMatch returns the length of the longest suffix of s that is a
+// strict prefix of tag (so split tags like "<th" + "ink>" are buffered).
+func partialSuffixMatch(s, tag string) int {
+	maxLen := len(tag) - 1
+	if len(s) < maxLen {
+		maxLen = len(s)
+	}
+	for n := maxLen; n > 0; n-- {
+		if strings.HasSuffix(s, tag[:n]) {
+			return n
+		}
+	}
+	return 0
 }
 
 func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL string, mcpClients map[string]*mcpConnection, history []ChatMessage, availableTools []interface{}) ([]ChatMessage, error) {
@@ -108,6 +210,7 @@ func sendToModelWithCallbacks(ctx context.Context, serverURL string, mcpClients 
 	if len(availableTools) > 0 {
 		reqData["tools"] = availableTools
 	}
+	applyThinkingSetting(reqData, cb.thinking)
 
 	requestBody, err := json.Marshal(reqData)
 	if err != nil {
@@ -141,6 +244,41 @@ func sendToModelWithCallbacks(ctx context.Context, serverURL string, mcpClients 
 	var fullContent string
 	var finalFinishReason string
 	var accumulatedToolCalls []ToolCall
+	var thinkParser thinkStreamParser
+	sawThinking := false
+
+	emitContent := func(s string) {
+		if s == "" {
+			return
+		}
+		// Trim leading blank lines directly after a thinking block before the answer starts.
+		if fullContent == "" && sawThinking {
+			s = strings.TrimLeft(s, "\r\n")
+			if s == "" {
+				return
+			}
+		}
+		if firstTokenTime.IsZero() {
+			firstTokenTime = time.Now()
+		}
+		if cb.onToken != nil {
+			cb.onToken(s)
+		}
+		fullContent += s
+	}
+
+	emitThinking := func(s string) {
+		if s == "" {
+			return
+		}
+		sawThinking = true
+		if firstTokenTime.IsZero() {
+			firstTokenTime = time.Now()
+		}
+		if cb.onThinking != nil {
+			cb.onThinking(s)
+		}
+	}
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -156,8 +294,10 @@ func sendToModelWithCallbacks(ctx context.Context, serverURL string, mcpClients 
 		var chunk struct {
 			Choices []struct {
 				Delta struct {
-					Content   string     `json:"content"`
-					ToolCalls []ToolCall `json:"tool_calls"`
+					Content          string     `json:"content"`
+					ReasoningContent string     `json:"reasoning_content"`
+					Reasoning        string     `json:"reasoning"`
+					ToolCalls        []ToolCall `json:"tool_calls"`
 				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
@@ -179,19 +319,21 @@ func sendToModelWithCallbacks(ctx context.Context, serverURL string, mcpClients 
 				finalFinishReason = choice.FinishReason
 			}
 
-			// a) Text weiterreichen
-			if choice.Delta.Content != "" {
-				// time of the first token
-				if firstTokenTime.IsZero() {
-					firstTokenTime = time.Now()
-				}
-				if cb.onToken != nil {
-					cb.onToken(choice.Delta.Content)
-				}
-				fullContent += choice.Delta.Content
+			// a) Dedicated reasoning_content / reasoning fields (llama-server parsed thinking)
+			if choice.Delta.ReasoningContent != "" {
+				emitThinking(choice.Delta.ReasoningContent)
+			} else if choice.Delta.Reasoning != "" {
+				emitThinking(choice.Delta.Reasoning)
 			}
 
-			// b) Zerstückelte Tool-Calls wieder zusammenbauen
+			// b) Content stream (also handles inline <think>...</think> tags)
+			if choice.Delta.Content != "" {
+				thinkPart, contentPart := thinkParser.Feed(choice.Delta.Content)
+				emitThinking(thinkPart)
+				emitContent(contentPart)
+			}
+
+			// c) Zerstückelte Tool-Calls wieder zusammenbauen
 			for _, tc := range choice.Delta.ToolCalls {
 				if tc.Index != nil {
 					idx := *tc.Index
@@ -218,6 +360,10 @@ func sendToModelWithCallbacks(ctx context.Context, serverURL string, mcpClients 
 	}
 	if err := scanner.Err(); err != nil {
 		return history, err
+	}
+	if thinkTail, contentTail := thinkParser.Flush(); thinkTail != "" || contentTail != "" {
+		emitThinking(thinkTail)
+		emitContent(contentTail)
 	}
 	if cb.onTurnEnd != nil {
 		cb.onTurnEnd(fullContent)

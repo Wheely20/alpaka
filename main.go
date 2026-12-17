@@ -8,7 +8,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -206,7 +208,24 @@ func ensureLlamaInstalled() (string, error) {
 	return llamaPath, nil
 }
 
-func runModel(modelName string, ctxSize int, systemPrompt string) error {
+func validateThinkingFlag(meta GGUFMetadata, raw string) (string, error) {
+	val := strings.ToLower(strings.TrimSpace(raw))
+	if val == "" || val == "auto" {
+		return "", nil
+	}
+	if len(meta.ThinkingOptions) == 0 {
+		if meta.ThinkingMode == ThinkingModeAlways {
+			return "", fmt.Errorf("this model uses fixed thinking and does not support --think %q", val)
+		}
+		return "", fmt.Errorf("this model does not support thinking")
+	}
+	if !slices.Contains(meta.ThinkingOptions, val) {
+		return "", fmt.Errorf("invalid --think value %q for this model (allowed: %s)", val, strings.Join(meta.ThinkingOptions, ", "))
+	}
+	return val, nil
+}
+
+func runModel(modelName string, ctxSize int, systemPrompt string, initialThink string) error {
 	// 1. Pfad zur llama-server Binary finden
 	llamaCliPath, err := ensureLlamaInstalled()
 	if err != nil {
@@ -221,11 +240,17 @@ func runModel(modelName string, ctxSize int, systemPrompt string) error {
 	alpakaDir, _ := getAlpakaDir()
 	modelPath := filepath.Join(alpakaDir, "models", ensureGGUFSuffix(modelName))
 
+	modelMeta, _ := readGGUFMetadata(modelPath)
+	validatedThink, err := validateThinkingFlag(modelMeta, initialThink)
+	if err != nil {
+		return err
+	}
+
 	fmt.Printf("Starting chat with model: %s\n", modelName)
 	ctxString := strconv.Itoa(ctxSize)
 
 	// 2. Server im Hintergrund auf Port 8081 starten
-	cmd := exec.Command(serverPath, "-m", modelPath, "-c", ctxString, "--port", "8081", "--host", "127.0.0.1")
+	cmd := exec.Command(serverPath, "-m", modelPath, "-c", ctxString, "--jinja", "--port", "8081", "--host", "127.0.0.1")
 	// Wir verstecken die Server-Logs, indem wir Stdout/Stderr NICHT mit os.Stdout verknüpfen
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("Could not start backend server: %w", err)
@@ -262,7 +287,7 @@ func runModel(modelName string, ctxSize int, systemPrompt string) error {
 
 	// 5. Chat starten (TUI wenn interaktives Terminal, sonst Fallback)
 	if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
-		return startChatTUI(ctx, "http://127.0.0.1:8081", modelName, ctxSize, &mcpClients, systemPrompt, tools)
+		return startChatTUI(ctx, "http://127.0.0.1:8081", modelName, ctxSize, modelMeta, validatedThink, &mcpClients, systemPrompt, tools)
 	}
 
 	// Fallback für nicht-interaktive Terminals (Pipes etc.)
@@ -334,6 +359,7 @@ func runServer(modelName string, ctxSize int, port int) error {
 	serverArgs := []string{
 		"-m", modelPath,
 		"-c", ctxString, // context size
+		"--jinja",
 		"--port", fmt.Sprintf("%d", port),
 		"--host", "127.0.0.1",
 	}
@@ -368,6 +394,7 @@ var rootCmd = &cobra.Command{
 var ctxSize int
 var sysPrompt string
 var personaName string
+var thinkLevel string
 
 var runCmd = &cobra.Command{
 	Use:          "run [modelname]",
@@ -392,7 +419,7 @@ var runCmd = &cobra.Command{
 			}
 		}
 
-		return runModel(modelName, ctxSize, sysPrompt)
+		return runModel(modelName, ctxSize, sysPrompt, thinkLevel)
 	},
 }
 
@@ -615,6 +642,7 @@ func init() {
 	runCmd.Flags().IntVarP(&ctxSize, "ctx", "c", 8192, "Sets the maximum context size")
 	runCmd.Flags().StringVarP(&sysPrompt, "sys", "s", "", "Defines a custom system prompt for the AI")
 	runCmd.Flags().StringVarP(&personaName, "persona", "p", "", "Use a pre-defined persona")
+	runCmd.Flags().StringVar(&thinkLevel, "think", "", "Set thinking mode (off|on or low|medium|high depending on model)")
 
 	serveCmd.Flags().IntVarP(&ctxSize, "ctx", "c", 8192, "Sets the maximum context size")
 	serveCmd.Flags().IntVarP(&serverPort, "port", "p", 8080, "Port for the local server")
