@@ -277,3 +277,60 @@ func TestRenderContextBar(t *testing.T) {
 		t.Fatalf("expected usedTokens=0 after /clear, got %d", m.usedTokens)
 	}
 }
+
+func TestRegenerateLastTurn(t *testing.T) {
+	// 1. No user message -> returns false
+	if _, ok := truncateHistoryToLastUser(nil); ok {
+		t.Fatal("expected false on empty history")
+	}
+	if _, ok := truncateHistoryToLastUser([]ChatMessage{{Role: "system", Content: "sys"}}); ok {
+		t.Fatal("expected false on system-only history")
+	}
+
+	// 2. Drops assistant + tool messages after the last user message
+	hist := []ChatMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "first"},
+		{Role: "assistant", Content: "answer 1"},
+		{Role: "user", Content: "second"},
+		{Role: "assistant", Content: "", ToolCalls: []ToolCall{{ID: "1"}}},
+		{Role: "tool", ToolCallID: "1", Content: "tool out"},
+		{Role: "assistant", Content: "answer 2"},
+	}
+	trimmed, ok := truncateHistoryToLastUser(hist)
+	if !ok || len(trimmed) != 4 || trimmed[3].Role != "user" || trimmed[3].Content != "second" {
+		t.Fatalf("unexpected trimmed history: ok=%v %+v", ok, trimmed)
+	}
+
+	// 3. TUI /regen with nothing to regenerate prints notice
+	clients := map[string]*mcpConnection{}
+	m := newChatTUIModel(context.Background(), "http://127.0.0.1:8081", "test-model", 8192, "sys", &clients, nil, "dark")
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.textarea.SetValue("/regen")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.streaming {
+		t.Fatal("expected /regen with no user turn not to start streaming")
+	}
+	if !strings.Contains(ansi.Strip(m.plainContent), "[Nothing to regenerate]") {
+		t.Errorf("expected notice in viewport, got:\n%s", ansi.Strip(m.plainContent))
+	}
+
+	// 4. prepareRegenerate trims both history and visible entries back to last user entry
+	m.history = append(m.history,
+		ChatMessage{Role: "user", Content: "hello"},
+		ChatMessage{Role: "assistant", Content: "old reply"},
+	)
+	m.appendEntry(entryUser, "hello")
+	m.appendEntry(entryTool, "[Using Tool: web_search...]")
+	m.appendEntry(entryAssistant, "old reply")
+
+	if !m.prepareRegenerate() {
+		t.Fatal("expected prepareRegenerate to succeed")
+	}
+	if len(m.history) != 2 || m.history[1].Content != "hello" {
+		t.Fatalf("unexpected history after prepareRegenerate: %+v", m.history)
+	}
+	if last := m.entries[len(m.entries)-1]; last.kind != entryUser || last.raw != "hello" {
+		t.Fatalf("expected last visible entry to be user 'hello', got %+v", last)
+	}
+}

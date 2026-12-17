@@ -268,19 +268,19 @@ type chatTUIModel struct {
 }
 
 var (
-	chatHeaderStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205"))
-	chatUserPrompt  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("42"))
-	chatUserText    = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
-	chatToolStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
-	chatErrStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
-	chatStatusStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	chatStatsStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("177"))
-	chatCtxOkStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
+	chatHeaderStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205"))
+	chatUserPrompt   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("42"))
+	chatUserText     = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
+	chatToolStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	chatErrStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
+	chatStatusStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	chatStatsStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("177"))
+	chatCtxOkStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
 	chatCtxWarnStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 	chatCtxCritStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
-	chatSelStyle    = lipgloss.NewStyle().Background(lipgloss.Color("#2563eb")).Foreground(lipgloss.Color("#ffffff"))
-	chatInputBorder = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("63")).Padding(0, 1)
-	chatConfBox     = lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(lipgloss.Color("196")).Padding(1, 2)
+	chatSelStyle     = lipgloss.NewStyle().Background(lipgloss.Color("#2563eb")).Foreground(lipgloss.Color("#ffffff"))
+	chatInputBorder  = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("63")).Padding(0, 1)
+	chatConfBox      = lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(lipgloss.Color("196")).Padding(1, 2)
 )
 
 func newChatTUIModel(ctx context.Context, serverURL, modelName string, ctxSize int, sysPrompt string, mcpClients *map[string]*mcpConnection, availableTools []interface{}, glamourStyle string) *chatTUIModel {
@@ -345,7 +345,7 @@ func (m *chatTUIModel) addWelcomeEntry() {
 	var info strings.Builder
 	info.WriteString(chatHeaderStyle.Render(ascii))
 	info.WriteString("\n")
-	info.WriteString(chatStatusStyle.Render(fmt.Sprintf("model: %s  •  tools: %d active  •  /tools  /clear  /exit", m.modelName, len(m.availTools))))
+	info.WriteString(chatStatusStyle.Render(fmt.Sprintf("model: %s  •  tools: %d active  •  /tools  /regen  /clear  /exit", m.modelName, len(m.availTools))))
 
 	m.entries = append(m.entries, chatEntry{
 		kind:     entrySystem,
@@ -598,6 +598,23 @@ func (m *chatTUIModel) appendEntry(kind entryKind, raw string) {
 	e := chatEntry{kind: kind, raw: raw}
 	e.rendered = m.renderEntry(e)
 	m.entries = append(m.entries, e)
+}
+
+func (m *chatTUIModel) prepareRegenerate() bool {
+	trimmed, ok := truncateHistoryToLastUser(m.history)
+	if !ok {
+		return false
+	}
+	m.history = trimmed
+	for i := len(m.entries) - 1; i >= 0; i-- {
+		if m.entries[i].kind == entryUser {
+			m.entries = m.entries[:i+1]
+			break
+		}
+	}
+	m.refreshViewport(true)
+	m.viewport.GotoBottom()
+	return true
 }
 
 func (m *chatTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -982,7 +999,6 @@ func (m *chatTUIModel) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.lastUsage = ""
 			m.entries = nil
 			m.addWelcomeEntry()
-			m.appendEntry(entryTool, "[Chat history cleared]")
 			m.refreshViewport(true)
 			return m, nil
 		case "/tools":
@@ -996,6 +1012,14 @@ func (m *chatTUIModel) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.toolMgr = newToolManagerState(cfg)
 			m.mode = chatModeTools
 			return m, nil
+		case "/regen", "/regenerate":
+			if !m.prepareRegenerate() {
+				m.appendEntry(entryTool, "[Nothing to regenerate]")
+				m.refreshViewport(true)
+				return m, nil
+			}
+			m.startStreamingTurn()
+			return m, m.spinner.Tick
 		}
 
 		m.appendEntry(entryUser, input)

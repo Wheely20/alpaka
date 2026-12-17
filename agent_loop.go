@@ -56,13 +56,13 @@ type Usage struct {
 }
 
 type streamCallbacks struct {
-	onToken        func(token string)
-	onTurnEnd      func(content string)
-	onToolStart    func(toolName string)
-	onToolDenied   func(toolName string)
-	onUsage        func(promptSpeed, genSpeed float64, usedTokens int)
-	onConfirmTool  func(toolName, argumentsJSON string) bool
-	onWarning      func(msg string)
+	onToken       func(token string)
+	onTurnEnd     func(content string)
+	onToolStart   func(toolName string)
+	onToolDenied  func(toolName string)
+	onUsage       func(promptSpeed, genSpeed float64, usedTokens int)
+	onConfirmTool func(toolName, argumentsJSON string) bool
+	onWarning     func(msg string)
 }
 
 func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL string, mcpClients map[string]*mcpConnection, history []ChatMessage, availableTools []interface{}) ([]ChatMessage, error) {
@@ -510,6 +510,18 @@ func getAllAvailableTools(ctx context.Context, clients map[string]*mcpConnection
 	return allTools, nil
 }
 
+// truncateHistoryToLastUser trims history to everything up to and including
+// the last user message so the previous assistant turn (and its tool calls)
+// can be regenerated. Returns false if no user message exists.
+func truncateHistoryToLastUser(history []ChatMessage) ([]ChatMessage, bool) {
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Role == "user" {
+			return history[:i+1], true
+		}
+	}
+	return history, false
+}
+
 func startTerminalChat(ctx context.Context, serverURL string, mcpClients map[string]*mcpConnection, sysPrompt string, availableTools []interface{}) {
 	reader := bufio.NewReader(os.Stdin)
 	var history []ChatMessage
@@ -530,7 +542,25 @@ func startTerminalChat(ctx context.Context, serverURL string, mcpClients map[str
 		}
 		if input == "/clear" {
 			history = nil
+			if sysPrompt != "" {
+				history = append(history, ChatMessage{Role: "system", Content: sysPrompt})
+			}
 			fmt.Println("\033[33mChat history cleared.\033[0m")
+			continue
+		}
+		if input == "/regen" || input == "/regenerate" {
+			trimmed, ok := truncateHistoryToLastUser(history)
+			if !ok {
+				fmt.Println("\033[33m[Nothing to regenerate]\033[0m")
+				continue
+			}
+			history = trimmed
+			newHistory, err := sendToModelWithTools(ctx, reader, serverURL, mcpClients, history, availableTools)
+			if err != nil {
+				fmt.Printf("\n  [Error: %v]\n", err)
+			} else {
+				history = newHistory
+			}
 			continue
 		}
 		if input == "" {
