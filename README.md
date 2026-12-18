@@ -74,7 +74,7 @@ Starts a model in interactive chat mode.
 alpaka run [modelname]
 ```
 **Flags:**
-- `--ctx`, `-c`: Set the context size (default: 2048)
+- `--ctx`, `-c`: Set the context size (default: 8192)
 - `--sys`, `-s`: Define a custom system prompt
 
 *Example:* `alpaka run my-model -c 4096 -s "You are a helpful coding assistant."`
@@ -101,7 +101,10 @@ alpaka config set-cli /path/to/custom/llama-cli
 ```
 
 #### `mcp` / `tool` - Tools and external MCP servers
-Alpaka ships native tools (`alpaka tool list|enable|disable`) and can connect to external [MCP](https://modelcontextprotocol.io) servers. Native tools are **disabled by default**; enable them with `alpaka tool enable <name>`. Their tools are offered to the model as `servername__toolname`.
+Alpaka ships native tools (`execute_terminal`, `web_search`, `web_fetch`, `add_numbers`) — run `alpaka tool` to open the interactive TUI or use `alpaka tool list|enable|disable` — and can connect to external [MCP](https://modelcontextprotocol.io) servers. Inside `alpaka run`, you can also type `/tools` to toggle tools and MCP servers live. Native tools are **disabled by default**; enable them with `alpaka tool` or `alpaka tool enable <name>`. Their tools are offered to the model as `servername__toolname`.
+
+- `web_search` searches the web via DuckDuckGo without any API key or configuration.
+- `web_fetch` fetches full pages by URL, extracts the main readable content (Mozilla Readability), blocks local/private network addresses (SSRF protection), and supports reading long pages in chunks via `offset`.
 
 ```bash
 # local process (stdio) - put '--' in front of the command
@@ -110,8 +113,17 @@ alpaka mcp add github -e GITHUB_PERSONAL_ACCESS_TOKEN='${GITHUB_TOKEN}' -- npx -
 # remote server (streamable HTTP, or --transport sse for the legacy protocol)
 alpaka mcp add remote --url https://example.com/mcp -H 'Authorization=Bearer ${TOKEN}' --timeout 60
 
+# require confirmation before running any tool from a server
+alpaka mcp add remote --url https://example.com/mcp --confirm
+
 alpaka mcp list
 alpaka mcp disable github   # also: enable, remove
+
+# manage per-tool or per-server confirmation rules
+alpaka tool confirm list
+alpaka tool confirm add github__create_issue
+alpaka tool confirm add 'remote__*'
+alpaka tool confirm remove 'remote__*'
 ```
 
 - Use `${VAR}` in `env` and header values so secrets stay out of the config. A server whose variables are not set is skipped with a warning.
@@ -123,6 +135,7 @@ alpaka mcp disable github   # also: enable, remove
 |---|---|---|
 | `mcp_timeout` | `30` | Seconds for connecting and for each tool call (per server: `timeout`, or env `ALPAKA_MCP_TIMEOUT`) |
 | `mcp_max_result_chars` | `16000` | Maximum length of a tool result passed to the model, longer results are truncated |
+| `confirm_tools` | `[]` | Tool patterns (`server__tool` or `server__*`) requiring user confirmation before execution |
 
 ## 📁 Directory Structure
 

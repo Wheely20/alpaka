@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"sort"
@@ -54,7 +55,147 @@ type Usage struct {
 	CompletionTokens int `json:"completion_tokens"`
 }
 
+// ThinkingSetting configures per-request reasoning behavior for llama-server.
+type ThinkingSetting struct {
+	Mode  ThinkingMode
+	Value string // "on"|"off" for toggle, "low"|"medium"|"high" for levels; "" = model default
+}
+
+func applyThinkingSetting(reqData map[string]interface{}, setting ThinkingSetting) {
+	val := strings.ToLower(strings.TrimSpace(setting.Value))
+	if val == "" || val == "auto" {
+		return
+	}
+	switch setting.Mode {
+	case ThinkingModeToggle:
+		switch val {
+		case "on", "true":
+			reqData["chat_template_kwargs"] = map[string]interface{}{"enable_thinking": true}
+		case "off", "false":
+			reqData["chat_template_kwargs"] = map[string]interface{}{"enable_thinking": false}
+		}
+	case ThinkingModeLevels:
+		reqData["reasoning_effort"] = val
+		reqData["chat_template_kwargs"] = map[string]interface{}{"reasoning_effort": val}
+	}
+}
+
+type streamCallbacks struct {
+	thinking      ThinkingSetting
+	onToken       func(token string)
+	onThinking    func(token string)
+	onTurnEnd     func(content string)
+	onToolStart   func(toolName string)
+	onToolDenied  func(toolName string)
+	onUsage       func(promptSpeed, genSpeed float64, usedTokens int)
+	onConfirmTool func(toolName, argumentsJSON string) bool
+	onWarning     func(msg string)
+}
+
+// thinkStreamParser incrementally separates inline <think>...</think> blocks
+// from regular answer content across arbitrary streaming chunk boundaries.
+type thinkStreamParser struct {
+	inThink bool
+	pending string
+}
+
+const (
+	thinkOpenTag  = "<think>"
+	thinkCloseTag = "</think>"
+)
+
+func (p *thinkStreamParser) Feed(chunk string) (thinking string, content string) {
+	if chunk == "" {
+		return "", ""
+	}
+	data := p.pending + chunk
+	p.pending = ""
+
+	var thinkOut, contentOut strings.Builder
+	for len(data) > 0 {
+		if !p.inThink {
+			idx := strings.Index(data, thinkOpenTag)
+			if idx >= 0 {
+				contentOut.WriteString(data[:idx])
+				data = data[idx+len(thinkOpenTag):]
+				p.inThink = true
+				continue
+			}
+			keep := partialSuffixMatch(data, thinkOpenTag)
+			contentOut.WriteString(data[:len(data)-keep])
+			p.pending = data[len(data)-keep:]
+			break
+		}
+
+		idx := strings.Index(data, thinkCloseTag)
+		if idx >= 0 {
+			thinkOut.WriteString(data[:idx])
+			data = data[idx+len(thinkCloseTag):]
+			p.inThink = false
+			continue
+		}
+		keep := partialSuffixMatch(data, thinkCloseTag)
+		thinkOut.WriteString(data[:len(data)-keep])
+		p.pending = data[len(data)-keep:]
+		break
+	}
+
+	return thinkOut.String(), contentOut.String()
+}
+
+func (p *thinkStreamParser) Flush() (thinking string, content string) {
+	rem := p.pending
+	p.pending = ""
+	if p.inThink {
+		return rem, ""
+	}
+	return "", rem
+}
+
+// partialSuffixMatch returns the length of the longest suffix of s that is a
+// strict prefix of tag (so split tags like "<th" + "ink>" are buffered).
+func partialSuffixMatch(s, tag string) int {
+	maxLen := len(tag) - 1
+	if len(s) < maxLen {
+		maxLen = len(s)
+	}
+	for n := maxLen; n > 0; n-- {
+		if strings.HasSuffix(s, tag[:n]) {
+			return n
+		}
+	}
+	return 0
+}
+
 func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL string, mcpClients map[string]*mcpConnection, history []ChatMessage, availableTools []interface{}) ([]ChatMessage, error) {
+	return sendToModelWithCallbacks(ctx, serverURL, mcpClients, history, availableTools, streamCallbacks{
+		onToken: func(token string) {
+			fmt.Print(token)
+		},
+		onTurnEnd: func(_ string) {
+			fmt.Println()
+		},
+		onToolStart: func(toolName string) {
+			fmt.Printf("[Using Tool: %s...]\n", toolName)
+		},
+		onToolDenied: func(_ string) {
+			fmt.Println("\033[31m[Execution denied by user]\033[0m")
+		},
+		onUsage: func(promptSpeed, genSpeed float64, _ int) {
+			if promptSpeed > 0 || genSpeed > 0 {
+				fmt.Printf("\n\033[35m[ Prompt: %.1f t/s | Generation: %.1f t/s ]\033[0m\n", promptSpeed, genSpeed)
+			}
+		},
+		onConfirmTool: func(toolName, argumentsJSON string) bool {
+			return promptToolConfirmation(reader, toolName, argumentsJSON)
+		},
+		onWarning: func(msg string) {
+			fmt.Println(msg)
+		},
+	})
+}
+
+func sendToModelWithCallbacks(ctx context.Context, serverURL string, mcpClients map[string]*mcpConnection, history []ChatMessage, availableTools []interface{}, cb streamCallbacks) ([]ChatMessage, error) {
 	// 1. prepare the request body for the API
 	reqData := map[string]interface{}{
 		"model":    "default",
@@ -69,6 +210,7 @@ func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL s
 	if len(availableTools) > 0 {
 		reqData["tools"] = availableTools
 	}
+	applyThinkingSetting(reqData, cb.thinking)
 
 	requestBody, err := json.Marshal(reqData)
 	if err != nil {
@@ -91,11 +233,52 @@ func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL s
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode >= 400 {
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		return history, formatServerHTTPError(resp.StatusCode, bodyBytes)
+	}
+
 	// 2. read the response line by line (streaming)
 	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	var fullContent string
 	var finalFinishReason string
 	var accumulatedToolCalls []ToolCall
+	var thinkParser thinkStreamParser
+	sawThinking := false
+
+	emitContent := func(s string) {
+		if s == "" {
+			return
+		}
+		// Trim leading blank lines directly after a thinking block before the answer starts.
+		if fullContent == "" && sawThinking {
+			s = strings.TrimLeft(s, "\r\n")
+			if s == "" {
+				return
+			}
+		}
+		if firstTokenTime.IsZero() {
+			firstTokenTime = time.Now()
+		}
+		if cb.onToken != nil {
+			cb.onToken(s)
+		}
+		fullContent += s
+	}
+
+	emitThinking := func(s string) {
+		if s == "" {
+			return
+		}
+		sawThinking = true
+		if firstTokenTime.IsZero() {
+			firstTokenTime = time.Now()
+		}
+		if cb.onThinking != nil {
+			cb.onThinking(s)
+		}
+	}
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -111,8 +294,10 @@ func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL s
 		var chunk struct {
 			Choices []struct {
 				Delta struct {
-					Content   string     `json:"content"`
-					ToolCalls []ToolCall `json:"tool_calls"`
+					Content          string     `json:"content"`
+					ReasoningContent string     `json:"reasoning_content"`
+					Reasoning        string     `json:"reasoning"`
+					ToolCalls        []ToolCall `json:"tool_calls"`
 				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
@@ -134,17 +319,21 @@ func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL s
 				finalFinishReason = choice.FinishReason
 			}
 
-			// a) Text direkt ins Terminal drucken
-			if choice.Delta.Content != "" {
-				// time of the first token
-				if firstTokenTime.IsZero() {
-					firstTokenTime = time.Now()
-				}
-				fmt.Print(choice.Delta.Content)
-				fullContent += choice.Delta.Content
+			// a) Dedicated reasoning_content / reasoning fields (llama-server parsed thinking)
+			if choice.Delta.ReasoningContent != "" {
+				emitThinking(choice.Delta.ReasoningContent)
+			} else if choice.Delta.Reasoning != "" {
+				emitThinking(choice.Delta.Reasoning)
 			}
 
-			// b) Zerstückelte Tool-Calls wieder zusammenbauen
+			// b) Content stream (also handles inline <think>...</think> tags)
+			if choice.Delta.Content != "" {
+				thinkPart, contentPart := thinkParser.Feed(choice.Delta.Content)
+				emitThinking(thinkPart)
+				emitContent(contentPart)
+			}
+
+			// c) Zerstückelte Tool-Calls wieder zusammenbauen
 			for _, tc := range choice.Delta.ToolCalls {
 				if tc.Index != nil {
 					idx := *tc.Index
@@ -172,18 +361,35 @@ func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL s
 	if err := scanner.Err(); err != nil {
 		return history, err
 	}
-	fmt.Println() // Zeilenumbruch nach der fertigen Antwort
+	if thinkTail, contentTail := thinkParser.Flush(); thinkTail != "" || contentTail != "" {
+		emitThinking(thinkTail)
+		emitContent(contentTail)
+	}
+	if cb.onTurnEnd != nil {
+		cb.onTurnEnd(fullContent)
+	}
+	if finalFinishReason == "length" && cb.onWarning != nil {
+		cb.onWarning("[Response truncated: context limit reached. Try /clear or restart with a larger --ctx value.]")
+	}
 
-	// --- PRINT STATS ---
-	if finalUsage != nil && !firstTokenTime.IsZero() {
-		promptSecs := firstTokenTime.Sub(startTime).Seconds()
-		genSecs := time.Since(firstTokenTime).Seconds()
+	// --- STATS ---
+	if finalUsage != nil {
+		var promptSpeed, genSpeed float64
+		if !firstTokenTime.IsZero() {
+			promptSecs := firstTokenTime.Sub(startTime).Seconds()
+			genSecs := time.Since(firstTokenTime).Seconds()
 
-		promptSpeed := float64(finalUsage.PromptTokens) / promptSecs
-		genSpeed := float64(finalUsage.CompletionTokens) / genSecs
-
-		// \033[35m ANSI Farbcode für Magenta/Pink
-		fmt.Printf("\n\033[35m[ Prompt: %.1f t/s | Generation: %.1f t/s ]\033[0m\n", promptSpeed, genSpeed)
+			if promptSecs > 0 {
+				promptSpeed = float64(finalUsage.PromptTokens) / promptSecs
+			}
+			if genSecs > 0 {
+				genSpeed = float64(finalUsage.CompletionTokens) / genSecs
+			}
+		}
+		usedTokens := finalUsage.PromptTokens + finalUsage.CompletionTokens
+		if cb.onUsage != nil {
+			cb.onUsage(promptSpeed, genSpeed, usedTokens)
+		}
 	}
 
 	// 3. Add the model's response to the history
@@ -197,22 +403,32 @@ func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL s
 	// --- AGENTIC LOOP ---
 	if finalFinishReason == "tool_calls" && len(accumulatedToolCalls) > 0 {
 		cfg, cfgErr := loadConfig()
-		if cfgErr != nil {
-			fmt.Printf("Warning: could not load config, 'confirm_tools' may not apply: %v\n", cfgErr)
+		if cfgErr != nil && cb.onWarning != nil {
+			cb.onWarning(fmt.Sprintf("Warning: could not load config, 'confirm_tools' may not apply: %v", cfgErr))
 		}
 		for _, toolCall := range accumulatedToolCalls {
 			var toolResultString string
 
 			if requiresToolConfirmation(toolCall.Function.Name, cfg) {
-				if !promptToolConfirmation(reader, toolCall.Function.Name, toolCall.Function.Arguments) {
-					fmt.Println("\033[31m[Execution denied by user]\033[0m")
+				allowed := false
+				if cb.onConfirmTool != nil {
+					allowed = cb.onConfirmTool(toolCall.Function.Name, toolCall.Function.Arguments)
+				}
+				if !allowed {
+					if cb.onToolDenied != nil {
+						cb.onToolDenied(toolCall.Function.Name)
+					}
 					toolResultString = "Tool error: The user denied the execution of this command."
 				} else {
-					fmt.Printf("[Using Tool: %s...]\n", toolCall.Function.Name)
+					if cb.onToolStart != nil {
+						cb.onToolStart(toolCall.Function.Name)
+					}
 					toolResultString = executeLocalTool(ctx, mcpClients, toolCall.Function.Name, toolCall.Function.Arguments)
 				}
 			} else {
-				fmt.Printf("[Using Tool: %s...]\n", toolCall.Function.Name)
+				if cb.onToolStart != nil {
+					cb.onToolStart(toolCall.Function.Name)
+				}
 				toolResultString = executeLocalTool(ctx, mcpClients, toolCall.Function.Name, toolCall.Function.Arguments)
 			}
 
@@ -225,10 +441,31 @@ func sendToModelWithTools(ctx context.Context, reader *bufio.Reader, serverURL s
 		}
 
 		// Rekursion für die Folge-Antwort nach der Tool-Ausführung
-		return sendToModelWithTools(ctx, reader, serverURL, mcpClients, history, availableTools)
+		return sendToModelWithCallbacks(ctx, serverURL, mcpClients, history, availableTools, cb)
 	}
 
 	return history, nil
+}
+
+func formatServerHTTPError(statusCode int, body []byte) error {
+	var apiErr struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &apiErr); err == nil && apiErr.Error.Message != "" {
+		msg := strings.TrimSpace(apiErr.Error.Message)
+		if apiErr.Error.Type == "exceed_context_size_error" || strings.Contains(strings.ToLower(msg), "exceeds the available context size") {
+			return fmt.Errorf("context limit exceeded (%s). Try /clear or restart with a larger --ctx value (e.g. -c 16384)", msg)
+		}
+		return fmt.Errorf("server error (HTTP %d): %s", statusCode, msg)
+	}
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed != "" {
+		return fmt.Errorf("server error (HTTP %d): %s", statusCode, trimmed)
+	}
+	return fmt.Errorf("server error (HTTP %d %s)", statusCode, http.StatusText(statusCode))
 }
 
 // executeLocalTool schickt den Tool-Call an den laufenden MCP-Server
@@ -419,6 +656,18 @@ func getAllAvailableTools(ctx context.Context, clients map[string]*mcpConnection
 	return allTools, nil
 }
 
+// truncateHistoryToLastUser trims history to everything up to and including
+// the last user message so the previous assistant turn (and its tool calls)
+// can be regenerated. Returns false if no user message exists.
+func truncateHistoryToLastUser(history []ChatMessage) ([]ChatMessage, bool) {
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Role == "user" {
+			return history[:i+1], true
+		}
+	}
+	return history, false
+}
+
 func startTerminalChat(ctx context.Context, serverURL string, mcpClients map[string]*mcpConnection, sysPrompt string, availableTools []interface{}) {
 	reader := bufio.NewReader(os.Stdin)
 	var history []ChatMessage
@@ -439,7 +688,25 @@ func startTerminalChat(ctx context.Context, serverURL string, mcpClients map[str
 		}
 		if input == "/clear" {
 			history = nil
+			if sysPrompt != "" {
+				history = append(history, ChatMessage{Role: "system", Content: sysPrompt})
+			}
 			fmt.Println("\033[33mChat history cleared.\033[0m")
+			continue
+		}
+		if input == "/regen" || input == "/regenerate" {
+			trimmed, ok := truncateHistoryToLastUser(history)
+			if !ok {
+				fmt.Println("\033[33m[Nothing to regenerate]\033[0m")
+				continue
+			}
+			history = trimmed
+			newHistory, err := sendToModelWithTools(ctx, reader, serverURL, mcpClients, history, availableTools)
+			if err != nil {
+				fmt.Printf("\n  [Error: %v]\n", err)
+			} else {
+				history = newHistory
+			}
 			continue
 		}
 		if input == "" {

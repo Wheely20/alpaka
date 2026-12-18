@@ -8,9 +8,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 // initAlpakaDir stellt sicher, dass die grundlegende Ordnerstruktur existiert
@@ -61,6 +64,7 @@ type MCPServerConfig struct {
 // Config saves Settings in ~/.alpaka/config.json
 type Config struct {
 	LlamaCliPath      string                     `json:"llama_cli_path,omitempty"`
+	LlamaVersion      string                     `json:"llama_version,omitempty"`
 	EnabledTools      []string                   `json:"enabled_tools,omitempty"` // native tools are off by default (opt-in)
 	MCPServers        map[string]MCPServerConfig `json:"mcpServers,omitempty"`
 	MCPTimeout        int                        `json:"mcp_timeout,omitempty"`          // seconds, default 30
@@ -160,12 +164,12 @@ func getLlamaCliPath() (string, error) {
 		return path, nil
 	}
 
-	// Fallback: ~/.alpaka/bin/llama-cli
+	// Fallback: ~/.alpaka/bin/llama-cli(.exe)
 	alpakaDir, err := getAlpakaDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(alpakaDir, "bin", "llama-cli"), nil
+	return filepath.Join(alpakaDir, "bin", llamaBinaryName("llama-cli")), nil
 }
 
 // Prüfung, ob llama.cpp existiert
@@ -185,68 +189,43 @@ func ensureLlamaInstalled() (string, error) {
 			return "", fmt.Errorf("Download cancelled. Alpaka needs llama.cpp to function; please install it manually.")
 		}
 
-		fmt.Println("➡️  Downloading llama.cpp...")
+		fmt.Println("Downloading llama.cpp...")
 
 		if err := initAlpakaDir(); err != nil {
 			return "", fmt.Errorf("Could not create Alpaka directories: %w", err)
 		}
 
-		tag, err := getLatestLlamaTag()
+		tag, err := fetchLatestLlamaTag()
 		if err != nil {
 			return "", fmt.Errorf("Could not determine latest llama.cpp tag: %w", err)
 		}
 
-		downloadURL, err := getLlamaDownloadURL(tag)
-		if err != nil {
-			return "", fmt.Errorf("Could not determine download URL: %w", err)
-		}
-
-		// 1. Temporären Pfad für das Archiv definieren
-		archivePath := llamaPath + ".archive"
-
-		// 2. Das Archiv herunterladen
-		err = downloadFile(downloadURL, archivePath)
-		if err != nil {
-			return "", fmt.Errorf("Download failed: %w", err)
-		}
-
-		// 3. Archiv in den bin-Ordner entpacken
-		destDir := filepath.Dir(llamaPath)
-		if runtime.GOOS == "windows" {
-			err = extractZip(archivePath, destDir)
-		} else {
-			err = extractTarGz(archivePath, destDir)
-		}
-		if err != nil {
-			return "", fmt.Errorf("Could not extract archive: %w", err)
-		}
-
-		// 4. llama-cli finden und in den richtigen Ordner verschieben
-		binaryName := filepath.Base(llamaPath)
-		err = filepath.Walk(destDir, func(path string, info os.FileInfo, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
-			// Wenn Datei in Unterordner
-			if !info.IsDir() && info.Name() == binaryName && path != llamaPath {
-				// Nach ~/.alpaka/bin/llama-cli verschieben
-				os.Rename(path, llamaPath)
-			}
-			return nil
-		})
-		if err != nil {
-			return "", fmt.Errorf("Could not locate binary after extraction: %w", err)
-		}
-
-		if err := os.Chmod(llamaPath, 0755); err != nil {
-			return "", fmt.Errorf("Could not make file executable: %w", err)
+		if err := installLlamaCpp(tag); err != nil {
+			return "", err
 		}
 	}
 
 	return llamaPath, nil
 }
 
-func runModel(modelName string, ctxSize int, systemPrompt string) error {
+func validateThinkingFlag(meta GGUFMetadata, raw string) (string, error) {
+	val := strings.ToLower(strings.TrimSpace(raw))
+	if val == "" || val == "auto" {
+		return "", nil
+	}
+	if len(meta.ThinkingOptions) == 0 {
+		if meta.ThinkingMode == ThinkingModeAlways {
+			return "", fmt.Errorf("this model uses fixed thinking and does not support --think %q", val)
+		}
+		return "", fmt.Errorf("this model does not support thinking")
+	}
+	if !slices.Contains(meta.ThinkingOptions, val) {
+		return "", fmt.Errorf("invalid --think value %q for this model (allowed: %s)", val, strings.Join(meta.ThinkingOptions, ", "))
+	}
+	return val, nil
+}
+
+func runModel(modelName string, ctxSize int, systemPrompt string, initialThink string) error {
 	// 1. Pfad zur llama-server Binary finden
 	llamaCliPath, err := ensureLlamaInstalled()
 	if err != nil {
@@ -261,11 +240,17 @@ func runModel(modelName string, ctxSize int, systemPrompt string) error {
 	alpakaDir, _ := getAlpakaDir()
 	modelPath := filepath.Join(alpakaDir, "models", ensureGGUFSuffix(modelName))
 
+	modelMeta, _ := readGGUFMetadata(modelPath)
+	validatedThink, err := validateThinkingFlag(modelMeta, initialThink)
+	if err != nil {
+		return err
+	}
+
 	fmt.Printf("Starting chat with model: %s\n", modelName)
 	ctxString := strconv.Itoa(ctxSize)
 
 	// 2. Server im Hintergrund auf Port 8081 starten
-	cmd := exec.Command(serverPath, "-m", modelPath, "-c", ctxString, "--port", "8081", "--host", "127.0.0.1")
+	cmd := exec.Command(serverPath, "-m", modelPath, "-c", ctxString, "--jinja", "--port", "8081", "--host", "127.0.0.1")
 	// Wir verstecken die Server-Logs, indem wir Stdout/Stderr NICHT mit os.Stdout verknüpfen
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("Could not start backend server: %w", err)
@@ -300,7 +285,12 @@ func runModel(modelName string, ctxSize int, systemPrompt string) error {
 		fmt.Printf("MCP Tools active (%d tools loaded from %d servers)\n", len(tools), len(mcpClients))
 	}
 
-	// Originale llama.cpp ASCII-Art
+	// 5. Chat starten (TUI wenn interaktives Terminal, sonst Fallback)
+	if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
+		return startChatTUI(ctx, "http://127.0.0.1:8081", modelName, ctxSize, modelMeta, validatedThink, &mcpClients, systemPrompt, tools)
+	}
+
+	// Fallback für nicht-interaktive Terminals (Pipes etc.)
 	asciiArt := `
  █████╗ ██╗     ██████╗  █████╗ ██╗  ██╗ █████╗ 
 ██╔══██╗██║     ██╔══██╗██╔══██╗██║ ██╔╝██╔══██╗
@@ -321,7 +311,6 @@ func runModel(modelName string, ctxSize int, systemPrompt string) error {
 	fmt.Println("  /exit or Ctrl+C   stop or exit")
 	fmt.Println("  /clear            clear the chat history")
 
-	// 5. Chat starten
 	startTerminalChat(ctx, "http://127.0.0.1:8081", mcpClients, systemPrompt, tools)
 
 	return nil
@@ -370,6 +359,7 @@ func runServer(modelName string, ctxSize int, port int) error {
 	serverArgs := []string{
 		"-m", modelPath,
 		"-c", ctxString, // context size
+		"--jinja",
 		"--port", fmt.Sprintf("%d", port),
 		"--host", "127.0.0.1",
 	}
@@ -404,6 +394,7 @@ var rootCmd = &cobra.Command{
 var ctxSize int
 var sysPrompt string
 var personaName string
+var thinkLevel string
 
 var runCmd = &cobra.Command{
 	Use:          "run [modelname]",
@@ -428,7 +419,7 @@ var runCmd = &cobra.Command{
 			}
 		}
 
-		return runModel(modelName, ctxSize, sysPrompt)
+		return runModel(modelName, ctxSize, sysPrompt, thinkLevel)
 	},
 }
 
@@ -648,11 +639,12 @@ var selfupdateCmd = &cobra.Command{
 func init() {
 	rootCmd.CompletionOptions.DisableDefaultCmd = true
 
-	runCmd.Flags().IntVarP(&ctxSize, "ctx", "c", 2048, "Sets the maximum context size")
+	runCmd.Flags().IntVarP(&ctxSize, "ctx", "c", 8192, "Sets the maximum context size")
 	runCmd.Flags().StringVarP(&sysPrompt, "sys", "s", "", "Defines a custom system prompt for the AI")
 	runCmd.Flags().StringVarP(&personaName, "persona", "p", "", "Use a pre-defined persona")
+	runCmd.Flags().StringVar(&thinkLevel, "think", "", "Set thinking mode (off|on or low|medium|high depending on model)")
 
-	serveCmd.Flags().IntVarP(&ctxSize, "ctx", "c", 2048, "Sets the maximum context size")
+	serveCmd.Flags().IntVarP(&ctxSize, "ctx", "c", 8192, "Sets the maximum context size")
 	serveCmd.Flags().IntVarP(&serverPort, "port", "p", 8080, "Port for the local server")
 
 	rootCmd.AddCommand(runCmd)
